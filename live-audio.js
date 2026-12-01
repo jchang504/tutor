@@ -1,7 +1,7 @@
 /**
  * Gemini Live WebSocket + WebAudio PCM 16kHz/24kHz Streaming Engine (`live-audio.js`)
  *
- * Key architectural guarantees (v26):
+ * Key architectural guarantees (v27):
  * 1. Fresh WebSocket connection per vocabulary word (zero multi-word context drift).
  * 2. ZERO `tools` / `functionDeclarations` on the Live Audio WebSocket:
  *    Uses deterministic spoken sign-off phrases (`「好，我們看下一題！」`, `「好，我們跳過這題！」`,
@@ -11,14 +11,16 @@
  *    - Pre-speech 400ms clean digital-silence baseline + 500ms local pre-roll ring buffer.
  *    - Patient mid-sentence hesitation endpointing (~2.5–2.6s when halfway through a thought,
  *      paired with server `END_SENSITIVITY_LOW` + `silenceDurationMs: 2000`) so learners aren't cut off.
+ *    - RTT-aware turn recovery timers & fast-fail on transport-offline timeouts (`openMs === null`)
+ *      with instant network-recovery wake-up so cellular handoffs / dead zones self-heal smoothly.
  *    - Paced 16kHz PCM utterance replay with in-flight protection + watchdog-backed Repeat/Hint commands.
  * 4. Context-preserving Repeat (`repeatLastTutorPrompt`): repeats ONLY the tutor's last spoken prompt
  *    or follow-up question on a guaranteed clean socket (with automatic retry & TTS fallback).
  * 5. Clean Bluetooth Call / MediaSession Anchor for car steering-wheel Previous & Next buttons.
  */
 
-import { debugLogger, getNetworkSnapshot } from './debug-logger.js?v=26';
-import { numberedPinyinToToneMarks } from './pinyin-utils.js?v=26';
+import { debugLogger, getNetworkSnapshot } from './debug-logger.js?v=27';
+import { numberedPinyinToToneMarks } from './pinyin-utils.js?v=27';
 
 const LIVE_WS_ENDPOINT =
   'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent';
@@ -586,9 +588,62 @@ export class GeminiLiveVoicePipeline {
     this.lastLiveConfig = null;
     this.wordTurns = [];
     this.reconnectAttempts = 0;
-    this.maxReconnectAttempts = 4;
+    this.maxReconnectAttempts = 6;
     this.isReconnecting = false;
+    this.pendingReconnectArgs = null;
     this.connectionState = 'idle';
+
+    this._bindNetworkRecoveryListeners();
+  }
+
+  _bindNetworkRecoveryListeners() {
+    const wakeIfWaiting = () => {
+      if (
+        !this.isActive ||
+        this.intentionalClose ||
+        this.wordTerminalActionLocked ||
+        this.pendingActionAfterPlayback
+      ) {
+        return;
+      }
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        return;
+      }
+      // If we are sleeping on a reconnect backoff timer OR exhausted attempts while offline,
+      // wake up immediately as soon as cellular/Wi-Fi signal returns!
+      if (this.reconnectTimer && this.pendingReconnectArgs) {
+        clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = null;
+        const { closeCode, closeReason, modelRotationOffset } = this.pendingReconnectArgs;
+        this.pendingReconnectArgs = null;
+        debugLogger.log(
+          'info',
+          'reconnect_woke_on_network',
+          'Network recovered during backoff; reconnecting immediately',
+          { net: getNetworkSnapshot() }
+        );
+        this._executeScheduledReconnect(closeCode, closeReason, modelRotationOffset);
+      } else if (
+        this.connectionState === 'disconnected' &&
+        !this.isReconnecting &&
+        this.currentWord &&
+        this.lastLiveConfig
+      ) {
+        this.reconnectAttempts = 0;
+        this._attemptAutoReconnect(1006, 'network_recovered');
+      }
+    };
+
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('online', wakeIfWaiting);
+    }
+    if (
+      typeof navigator !== 'undefined' &&
+      navigator.connection &&
+      typeof navigator.connection.addEventListener === 'function'
+    ) {
+      navigator.connection.addEventListener('change', wakeIfWaiting);
+    }
   }
 
   setAudioConfig({ routingMode, preferredDeviceId } = {}) {
@@ -1522,12 +1577,18 @@ export class GeminiLiveVoicePipeline {
     );
     this._clearTurnTimers();
 
+    const netNow = getNetworkSnapshot();
+    const rttMs = typeof netNow?.rttMs === 'number' ? netNow.rttMs : 0;
+    const isSlowCellular =
+      rttMs >= 150 || netNow?.eff === '3g' || netNow?.eff === '2g' || netNow?.eff === 'slow-2g';
+    const rttExtraMs = isSlowCellular ? Math.min(2000, Math.max(600, Math.round(rttMs * 4))) : 0;
+
     const recoveryReasonTag = isManualDone ? 'manual_done_no_reply' : 'no_reply_auto_continue';
     const recoveryWaitMs = isManualDone
-      ? 1500
+      ? 1800 + Math.round(rttExtraMs * 0.6)
       : hadUserSpeech || liveTranscriptSnapshot
-      ? 2500
-      : 1800;
+      ? 2800 + rttExtraMs
+      : 2000 + Math.round(rttExtraMs * 0.5);
 
     this._armNoReplyTimer(recoveryWaitMs, recoveryReasonTag, micStats);
 
@@ -1652,8 +1713,8 @@ export class GeminiLiveVoicePipeline {
       this.pendingCommittedReplayChunks = this.lastCommittedPcmChunks;
       this.lastCommittedPcmChunks = null;
       this.consecutiveWedgedRefreshes += 1;
-      // Keep primary Gemini 2.5 Native Audio unless 3+ consecutive socket refreshes all failed
-      const rotationOffset = this.consecutiveWedgedRefreshes >= 3 ? 1 : 0;
+      // Rotate to fallback model after 2 consecutive wedged ASR refreshes in case a backend instance is stuck
+      const rotationOffset = this.consecutiveWedgedRefreshes >= 2 ? 1 : 0;
 
       debugLogger.log(
         'warn',
@@ -2087,7 +2148,8 @@ export class GeminiLiveVoicePipeline {
 
     this.isReconnecting = true;
     this.reconnectAttempts += 1;
-    const delayMs = this.reconnectAttempts === 1 ? 450 : this.reconnectAttempts === 2 ? 1100 : 2000;
+    const backoffTable = [800, 1800, 3200, 5000, 7000, 9000];
+    const delayMs = backoffTable[Math.min(backoffTable.length - 1, this.reconnectAttempts - 1)];
 
     // Immediately rotate to the next Live model candidate if a model crashed mid-word with 1007/1008/1011!
     const modelRotationOffset =
@@ -2117,31 +2179,37 @@ export class GeminiLiveVoicePipeline {
       clearTimeout(this.reconnectTimer);
     }
 
-    this.reconnectTimer = setTimeout(async () => {
+    this.pendingReconnectArgs = { closeCode, closeReason, modelRotationOffset };
+    this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
-      if (
-        !this.isActive ||
-        this.intentionalClose ||
-        this.wordTerminalActionLocked ||
-        this.pendingActionAfterPlayback
-      ) {
-        this.isReconnecting = false;
-        return;
-      }
-      try {
-        await this._openSocketWithFallbacks(
-          this.currentWord,
-          this.lastLiveConfig,
-          this.wordTurns.length > 0,
-          modelRotationOffset
-        );
-        this.isReconnecting = false;
-      } catch (err) {
-        this.isReconnecting = false;
-        debugLogger.log('error', 'auto_reconnect_failed', err.message || String(err));
-        this._attemptAutoReconnect(closeCode, closeReason);
-      }
+      this.pendingReconnectArgs = null;
+      this._executeScheduledReconnect(closeCode, closeReason, modelRotationOffset);
     }, delayMs);
+  }
+
+  async _executeScheduledReconnect(closeCode, closeReason, modelRotationOffset) {
+    if (
+      !this.isActive ||
+      this.intentionalClose ||
+      this.wordTerminalActionLocked ||
+      this.pendingActionAfterPlayback
+    ) {
+      this.isReconnecting = false;
+      return;
+    }
+    try {
+      await this._openSocketWithFallbacks(
+        this.currentWord,
+        this.lastLiveConfig,
+        this.wordTurns.length > 0,
+        modelRotationOffset
+      );
+      this.isReconnecting = false;
+    } catch (err) {
+      this.isReconnecting = false;
+      debugLogger.log('error', 'auto_reconnect_failed', err.message || String(err));
+      this._attemptAutoReconnect(closeCode, closeReason);
+    }
   }
 
   async _openSocketWithFallbacks(word, liveConfig, isReconnect = false, rotationOffset = 0) {
@@ -2194,6 +2262,20 @@ export class GeminiLiveVoicePipeline {
           } catch (errMin) {
             lastErr = errMin;
           }
+        }
+        // If TCP/TLS never even opened (`openMs === null`), the cellular link itself is in a dead zone
+        // or tower handoff — do NOT waste 15+ seconds cycling through 3 more model names on the same host!
+        if (
+          (errExt && errExt.isTransportConnectTimeout) ||
+          (typeof navigator !== 'undefined' && navigator.onLine === false)
+        ) {
+          debugLogger.log(
+            'warn',
+            'transport_connect_abort_fallback',
+            `TCP/TLS unreachable on ${modelId}; skipping other model candidates until network recovers`,
+            { error: lastErr ? lastErr.message || String(lastErr) : 'unknown', net: getNetworkSnapshot() }
+          );
+          break;
         }
         debugLogger.log(
           'warn',
@@ -2275,7 +2357,12 @@ export class GeminiLiveVoicePipeline {
         this._emitState('connecting', `Connecting (${modelId.replace('models/', '')})...`);
       }
 
-      const setupTimeoutMs = isReconnect ? 5000 : 7000;
+      const netSnapInit = getNetworkSnapshot();
+      const slowCellSetup =
+        (typeof netSnapInit?.rttMs === 'number' && netSnapInit.rttMs >= 200) ||
+        netSnapInit?.eff === '3g' ||
+        netSnapInit?.eff === '2g';
+      const setupTimeoutMs = isReconnect ? (slowCellSetup ? 7500 : 5500) : slowCellSetup ? 8500 : 7000;
       const setupTimeout = setTimeout(() => {
         if (!setupCompleted) {
           debugLogger.log('warn', 'ws_setup_timeout', `Timeout waiting for setupComplete on ${modelId}`, {
@@ -2287,7 +2374,9 @@ export class GeminiLiveVoicePipeline {
           try {
             ws.close();
           } catch (_) {}
-          reject(new Error(`Timeout waiting for setupComplete on ${modelId}`));
+          const timeoutErr = new Error(`Timeout waiting for setupComplete on ${modelId}`);
+          timeoutErr.isTransportConnectTimeout = wsOpenMs === null;
+          reject(timeoutErr);
         }
       }, setupTimeoutMs);
 
@@ -2466,11 +2555,14 @@ export class GeminiLiveVoicePipeline {
 
               const finishReplayStream = () => {
                 if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
-                for (let z = 0; z < 4; z++) {
+                for (let z = 0; z < 6; z++) {
                   this._sendRawAudioChunkOnSocket(ws, ZERO_PCM16_100MS_BASE64);
                 }
                 this._flushAudioStreamEnd(ws);
-                this._armNoReplyTimer(4400, 'replay_no_reply', this.lastCommittedMicStats);
+                const replayNet = getNetworkSnapshot();
+                const replayRtt = typeof replayNet?.rttMs === 'number' ? replayNet.rttMs : 0;
+                const replayWaitMs = replayRtt >= 150 ? Math.min(6400, 5200 + Math.round(replayRtt * 3)) : 5200;
+                this._armNoReplyTimer(replayWaitMs, 'replay_no_reply', this.lastCommittedMicStats);
               };
 
               if (replayChunks.length <= 28) {
@@ -2577,7 +2669,9 @@ export class GeminiLiveVoicePipeline {
         });
         if (!setupCompleted) {
           clearTimeout(setupTimeout);
-          reject(new Error(`WebSocket error on ${modelId}`));
+          const wsErr = new Error(`WebSocket error on ${modelId}`);
+          wsErr.isTransportConnectTimeout = wsOpenMs === null;
+          reject(wsErr);
         }
       };
 
@@ -2603,6 +2697,7 @@ export class GeminiLiveVoicePipeline {
             `WebSocket closed (${code}: ${reason || 'setup rejected'}) on ${modelId}`
           );
           setupErr.isSetupSchemaRejection = code === 1007 || code === 1008;
+          setupErr.isTransportConnectTimeout = wsOpenMs === null;
           reject(setupErr);
           return;
         }

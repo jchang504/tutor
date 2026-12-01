@@ -434,8 +434,13 @@ function handleGetBatch_(body) {
     return (Number(b.spoken_freq) || 0) - (Number(a.spoken_freq) || 0);
   });
 
-  const targetNewMin = Math.max(1, Math.round(batchSize * newRatio));
-  const maxDueSlots = Math.max(0, batchSize - targetNewMin);
+  const studyMode =
+    String(body.studyMode || '').toLowerCase() === 'new_only' || newRatio >= 1
+      ? 'new_only'
+      : 'mixed';
+  const targetNewMin =
+    studyMode === 'new_only' ? batchSize : Math.max(1, Math.round(batchSize * newRatio));
+  const maxDueSlots = studyMode === 'new_only' ? 0 : Math.max(0, batchSize - targetNewMin);
 
   const selectedDue = duePool.slice(0, maxDueSlots);
   const neededNewCount = batchSize - selectedDue.length;
@@ -521,7 +526,8 @@ function handleGetBatch_(body) {
       total: enrichedBatch.length,
       dueReviews: selectedDue.length,
       newWords: selectedNew.length,
-      autoSupplementedTocfl: autoSupplemented
+      autoSupplementedTocfl: autoSupplemented,
+      studyMode: studyMode
     },
     liveAuth: liveAuth,
     settings: settings

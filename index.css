@@ -236,6 +236,47 @@ body {
   font-family: var(--font-mono);
 }
 
+.stage-subbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.study-mode-toggle {
+  display: inline-flex;
+  align-items: center;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  border-radius: 999px;
+  padding: 2px;
+  gap: 2px;
+}
+
+.study-mode-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 0.74rem;
+  font-weight: 600;
+  padding: 5px 10px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: background 0.18s ease, color 0.18s ease;
+  white-space: nowrap;
+}
+
+.study-mode-btn.active {
+  background: var(--accent-jade);
+  color: #08120e;
+}
+
+.study-mode-btn:not(.active):hover {
+  color: var(--text-primary);
+}
+
 .progress-track {
   width: 100%;
   height: 6px;

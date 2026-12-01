@@ -14,12 +14,12 @@
  */
 
 import { computeDeterministicScore, computeFsrsV5, scoreLabel } from './fsrs.js';
-import { APP_VERSION, debugLogger } from './debug-logger.js?v=26';
+import { APP_VERSION, debugLogger } from './debug-logger.js?v=27';
 import {
   ENABLE_USER_ASK_BACK_FLOW,
   GeminiLiveVoicePipeline
-} from './live-audio.js?v=26';
-import { numberedPinyinToToneMarks } from './pinyin-utils.js?v=26';
+} from './live-audio.js?v=27';
+import { numberedPinyinToToneMarks } from './pinyin-utils.js?v=27';
 import { SAMPLE_TAIWAN_BATCH } from './sample-vocab.js';
 
 function escapeRegExp(str = '') {
@@ -523,6 +523,7 @@ const STORAGE_KEYS = {
   TOCFL_LEVEL: 'tw_tutor_tocfl_level',
   BATCH_SIZE: 'tw_tutor_batch_size',
   NEW_RATIO: 'tw_tutor_new_ratio',
+  STUDY_MODE: 'tw_tutor_study_mode',
   VOICE_NAME: 'tw_tutor_voice_name',
   PREFERRED_LIVE_MODEL: 'tw_tutor_preferred_live_model',
   AUDIO_ROUTING_MODE: 'tw_tutor_audio_routing_mode',
@@ -617,6 +618,8 @@ export class MandarinTutorApp {
       stageProgressText: document.getElementById('stage-progress-text'),
       stageProgressBar: document.getElementById('stage-progress-fill'),
       activeAudioPill: document.getElementById('active-audio-pill'),
+      btnModeMixed: document.getElementById('btn-mode-mixed'),
+      btnModeNewOnly: document.getElementById('btn-mode-new-only'),
       englishPromptText: document.getElementById('english-prompt-text'),
       targetWordBox: document.getElementById('target-word-box'),
       targetHanzi: document.getElementById('target-hanzi'),
@@ -666,8 +669,10 @@ export class MandarinTutorApp {
       inputGasUrl: document.getElementById('input-gas-url'),
       inputSecret: document.getElementById('input-backend-secret'),
       inputDirectKey: document.getElementById('input-direct-gemini-key'),
+      inputStudyMode: document.getElementById('input-study-mode'),
       inputBatchSize: document.getElementById('input-batch-size'),
       inputNewRatio: document.getElementById('input-new-ratio'),
+      hintNewRatio: document.getElementById('hint-new-ratio'),
       inputTocflLevel: document.getElementById('input-tocfl-level'),
       inputVoiceName: document.getElementById('input-voice-name'),
       inputLiveModel: document.getElementById('input-live-model'),
@@ -697,6 +702,18 @@ export class MandarinTutorApp {
     };
 
     this.rawAnkiFileText = '';
+
+    if (this.els.btnModeMixed) {
+      this.els.btnModeMixed.addEventListener('click', () => this.setStudyMode('mixed', true));
+    }
+    if (this.els.btnModeNewOnly) {
+      this.els.btnModeNewOnly.addEventListener('click', () => this.setStudyMode('new_only', true));
+    }
+    if (this.els.inputStudyMode) {
+      this.els.inputStudyMode.addEventListener('change', () => {
+        this._syncNewRatioInputState(this.els.inputStudyMode.value);
+      });
+    }
 
     this.els.btnStartDriving.addEventListener('click', () => this.startDrivingSession());
     if (this.els.btnDoneSpeaking) {
@@ -908,6 +925,84 @@ export class MandarinTutorApp {
     }
   }
 
+  getStudyMode() {
+    return localStorage.getItem(STORAGE_KEYS.STUDY_MODE) === 'new_only' ? 'new_only' : 'mixed';
+  }
+
+  _syncNewRatioInputState(mode) {
+    const isNewOnly = mode === 'new_only';
+    if (this.els?.inputNewRatio) {
+      this.els.inputNewRatio.disabled = isNewOnly;
+      this.els.inputNewRatio.style.opacity = isNewOnly ? '0.5' : '1';
+    }
+    if (this.els?.hintNewRatio) {
+      this.els.hintNewRatio.textContent = isNewOnly
+        ? 'Ignored while Study Mode is set to New Words Only (always 100% new).'
+        : 'Fills remaining slots with new words if fewer reviews are due.';
+    }
+  }
+
+  syncStudyModeUi() {
+    const mode = this.getStudyMode();
+    const isNewOnly = mode === 'new_only';
+    const batchSize = Number(localStorage.getItem(STORAGE_KEYS.BATCH_SIZE) || 20);
+    const newPct = Math.max(0, Math.min(100, Number(localStorage.getItem(STORAGE_KEYS.NEW_RATIO) || 10)));
+    const duePct = Math.max(0, 100 - newPct);
+
+    if (this.els?.btnModeMixed) {
+      this.els.btnModeMixed.classList.toggle('active', !isNewOnly);
+      this.els.btnModeMixed.setAttribute('aria-pressed', String(!isNewOnly));
+    }
+    if (this.els?.btnModeNewOnly) {
+      this.els.btnModeNewOnly.classList.toggle('active', isNewOnly);
+      this.els.btnModeNewOnly.setAttribute('aria-pressed', String(isNewOnly));
+    }
+    if (this.els?.inputStudyMode) {
+      this.els.inputStudyMode.value = mode;
+    }
+    this._syncNewRatioInputState(mode);
+
+    if (this.els?.btnStartDriving) {
+      this.els.btnStartDriving.textContent = isNewOnly
+        ? `Start New Words Only (${batchSize} Words)`
+        : `Start Driving Session (${batchSize} Words)`;
+    }
+    if (!this.sessionActive && this.els?.stageProgressText) {
+      this.els.stageProgressText.textContent = isNewOnly
+        ? `Batch: ${batchSize} words (New Words Only)`
+        : `Batch: ${batchSize} words (${duePct}% Due / ${newPct}% New)`;
+    }
+  }
+
+  setStudyMode(mode, fromUser = false) {
+    const normalized = mode === 'new_only' ? 'new_only' : 'mixed';
+    const prev = this.getStudyMode();
+    localStorage.setItem(STORAGE_KEYS.STUDY_MODE, normalized);
+    this.syncStudyModeUi();
+
+    if (fromUser && normalized !== prev) {
+      debugLogger.log('info', 'study_mode_changed', `Switched study mode to ${normalized}`, {
+        studyMode: normalized,
+        sessionActive: Boolean(this.sessionActive)
+      });
+      if (this.sessionActive) {
+        this.showToast(
+          normalized === 'new_only'
+            ? 'Switched to New Words Only — takes effect on next batch (or Stop & Start now).'
+            : 'Switched to Mixed mode — takes effect on next batch (or Stop & Start now).',
+          'info'
+        );
+      } else {
+        this.showToast(
+          normalized === 'new_only'
+            ? 'Study Mode: New Words Only (100% unstudied words).'
+            : 'Study Mode: Mixed (Due reviews + new words).',
+          'success'
+        );
+      }
+    }
+  }
+
   loadSavedConfigIntoInputs() {
     this.els.inputGasUrl.value = localStorage.getItem(STORAGE_KEYS.GAS_URL) || '';
     this.els.inputSecret.value = localStorage.getItem(STORAGE_KEYS.SECRET) || '';
@@ -927,12 +1022,15 @@ export class MandarinTutorApp {
       this.els.inputMicDevice.value = localStorage.getItem(STORAGE_KEYS.MIC_DEVICE_ID) || 'auto';
     }
     this.els.selectSupplementLevel.value = localStorage.getItem(STORAGE_KEYS.TOCFL_LEVEL) || '2';
+    this.syncStudyModeUi();
   }
 
   async saveSettings() {
     const gasUrl = this.els.inputGasUrl.value.trim();
     const secret = this.els.inputSecret.value.trim();
     const directKey = this.els.inputDirectKey.value.trim();
+    const studyMode =
+      this.els.inputStudyMode && this.els.inputStudyMode.value === 'new_only' ? 'new_only' : 'mixed';
     const batchSize = this.els.inputBatchSize.value.trim() || '20';
     const newRatioPct = this.els.inputNewRatio.value.trim() || '10';
     const tocflLevel = this.els.inputTocflLevel.value.trim() || '2';
@@ -951,6 +1049,7 @@ export class MandarinTutorApp {
     localStorage.setItem(STORAGE_KEYS.GAS_URL, gasUrl);
     localStorage.setItem(STORAGE_KEYS.SECRET, secret);
     localStorage.setItem(STORAGE_KEYS.DIRECT_API_KEY, directKey);
+    localStorage.setItem(STORAGE_KEYS.STUDY_MODE, studyMode);
     localStorage.setItem(STORAGE_KEYS.BATCH_SIZE, batchSize);
     localStorage.setItem(STORAGE_KEYS.NEW_RATIO, newRatioPct);
     localStorage.setItem(STORAGE_KEYS.TOCFL_LEVEL, tocflLevel);
@@ -958,6 +1057,7 @@ export class MandarinTutorApp {
     localStorage.setItem(STORAGE_KEYS.PREFERRED_LIVE_MODEL, preferredLiveModel);
     localStorage.setItem(STORAGE_KEYS.AUDIO_ROUTING_MODE, audioRoutingMode);
     localStorage.setItem(STORAGE_KEYS.MIC_DEVICE_ID, micDeviceId);
+    this.syncStudyModeUi();
 
     this.pipeline.setAudioConfig({
       routingMode: audioRoutingMode,
@@ -979,6 +1079,7 @@ export class MandarinTutorApp {
     }
 
     debugLogger.log('info', 'settings_saved', 'Updated tutor settings', {
+      studyMode,
       batchSize,
       newRatioPct,
       tocflLevel,
@@ -1230,16 +1331,24 @@ export class MandarinTutorApp {
     const secret = (localStorage.getItem(STORAGE_KEYS.SECRET) || '').trim();
     const directKey = (localStorage.getItem(STORAGE_KEYS.DIRECT_API_KEY) || '').trim();
     const sentenceCache = this._readWordSentenceCache();
+    const studyMode = this.getStudyMode();
+    const isNewOnly = studyMode === 'new_only';
 
     if (gasUrl && secret) {
       const batchSize = Number(localStorage.getItem(STORAGE_KEYS.BATCH_SIZE) || 20);
-      const newRatio = Number(localStorage.getItem(STORAGE_KEYS.NEW_RATIO) || 10) / 100;
+      const newRatio = isNewOnly ? 1 : Number(localStorage.getItem(STORAGE_KEYS.NEW_RATIO) || 10) / 100;
       const tocflLevel = Number(localStorage.getItem(STORAGE_KEYS.TOCFL_LEVEL) || 2);
 
-      this.handlePipelineState('connecting', `Loading ${batchSize} pre-generated words from Sheet...`);
+      this.handlePipelineState(
+        'connecting',
+        isNewOnly
+          ? `Loading ${batchSize} new words from Sheet...`
+          : `Loading ${batchSize} pre-generated words from Sheet...`
+      );
       const res = await this.callBackend('get_batch', {
         batchSize,
         newWordRatio: newRatio,
+        studyMode,
         tocflLevel
       });
 
@@ -1262,9 +1371,14 @@ export class MandarinTutorApp {
       }
 
       const sum = res.batchSummary || {};
-      debugLogger.log('info', 'batch_loaded', `Loaded ${this.batch.length} words from Sheet`, sum);
+      debugLogger.log('info', 'batch_loaded', `Loaded ${this.batch.length} words from Sheet`, {
+        ...sum,
+        studyMode
+      });
       this.showToast(
-        `Loaded ${sum.total || this.batch.length} words (${sum.dueReviews || 0} due, ${sum.newWords || 0} new)`,
+        isNewOnly
+          ? `Loaded ${sum.total || this.batch.length} new words (New Words Only mode)`
+          : `Loaded ${sum.total || this.batch.length} words (${sum.dueReviews || 0} due, ${sum.newWords || 0} new)`,
         'success'
       );
     } else if (directKey) {
@@ -1275,7 +1389,9 @@ export class MandarinTutorApp {
           sentenceCache
         )
       );
-      debugLogger.log('info', 'batch_loaded_sample', 'Loaded 5 sample words (Direct Key Mode)');
+      debugLogger.log('info', 'batch_loaded_sample', 'Loaded 5 sample words (Direct Key Mode)', {
+        studyMode
+      });
       this.showToast('Loaded 5 sample Taiwanese Mandarin words (Direct Key Mode).', 'info');
     } else {
       this.els.drawerSettings.classList.remove('hidden');
@@ -1288,7 +1404,7 @@ export class MandarinTutorApp {
 
     if (this.currentIndex >= this.batch.length) {
       // Automatically fetch the next 20-word batch so long drives continue seamlessly!
-      this.showToast('Batch of 20 complete! Fetching next batch...', 'success');
+      this.showToast('Batch complete! Fetching next batch...', 'success');
       await this.loadNextBatch();
       this.currentIndex = 0;
       if (this.batch.length === 0) {
@@ -1317,7 +1433,7 @@ export class MandarinTutorApp {
       this.els.targetHanzi.textContent = 'Ready';
       this.els.targetPhonetics.textContent = 'Target word hidden until revealed';
       this.els.targetGloss.textContent = 'Tap Start Driving Session below';
-      this.els.stageProgressText.textContent = 'Batch: 20 words (90% Due / 10% New)';
+      this.syncStudyModeUi();
       this.els.stageProgressBar.style.width = '0%';
       return;
     }

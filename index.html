@@ -14,7 +14,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;700&family=Noto+Sans+TC:wght@500;700&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./index.css?v=26" />
+  <link rel="stylesheet" href="./index.css?v=27" />
 </head>
 <body>
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
@@ -77,9 +77,19 @@
           <div class="progress-track">
             <div id="stage-progress-fill" class="progress-fill"></div>
           </div>
-          <button id="active-audio-pill" class="audio-pill-btn" type="button" title="Tap to configure Bluetooth / Speakerphone Audio">
-            Audio: Bluetooth Call / Earbuds (Auto)
-          </button>
+          <div class="stage-subbar">
+            <button id="active-audio-pill" class="audio-pill-btn" type="button" title="Tap to configure Bluetooth / Speakerphone Audio">
+              Audio: Bluetooth Call / Earbuds (Auto)
+            </button>
+            <div class="study-mode-toggle" role="group" aria-label="Study Mode">
+              <button id="btn-mode-mixed" class="study-mode-btn active" type="button" aria-pressed="true">
+                Mixed
+              </button>
+              <button id="btn-mode-new-only" class="study-mode-btn" type="button" aria-pressed="false">
+                New Only
+              </button>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -193,6 +203,15 @@
 
         <div class="divider-line"></div>
 
+        <div class="field-group">
+          <label for="input-study-mode">Study Mode</label>
+          <select id="input-study-mode">
+            <option value="mixed" selected>Mixed (Due Reviews + New Words)</option>
+            <option value="new_only">New Words Only (100% Unstudied Words)</option>
+          </select>
+          <span class="field-hint">Use <strong>New Words Only</strong> to quickly clear through unstudied words and mark them reviewed.</span>
+        </div>
+
         <div class="form-row-2col">
           <div class="field-group">
             <label for="input-batch-size">Words per Batch (Default: 20)</label>
@@ -201,7 +220,7 @@
           <div class="field-group">
             <label for="input-new-ratio">Target New Words % (Default: 10%)</label>
             <input id="input-new-ratio" type="number" min="0" max="100" value="10" />
-            <span class="field-hint">Fills remaining slots with new words if fewer reviews are due.</span>
+            <span id="hint-new-ratio" class="field-hint">Fills remaining slots with new words if fewer reviews are due.</span>
           </div>
         </div>
 
@@ -417,7 +436,7 @@
     </div>
   </div>
 
-  <script type="module" src="./app.js?v=26"></script>
+  <script type="module" src="./app.js?v=27"></script>
   <script>
     if ('serviceWorker' in navigator) {
       let refreshing = false;
@@ -429,7 +448,7 @@
         }
       });
       window.addEventListener('load', () => {
-        navigator.serviceWorker.register('./sw.js?v=26').then((reg) => {
+        navigator.serviceWorker.register('./sw.js?v=27').then((reg) => {
           reg.update().catch(() => {});
         }).catch(() => {});
       });
