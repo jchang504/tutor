@@ -11,7 +11,7 @@
  *   Markdown diagnostic bundle (`<18KB`) for 1-tap sharing with Gemini.
  */
 
-export const APP_VERSION = 'v28';
+export const APP_VERSION = 'v29';
 const LOG_STORAGE_KEY = 'tw_tutor_debug_logs_v1';
 const MAX_LOG_ENTRIES = 400;
 const MAX_STREAM_TEXT_LEN = 1600;
@@ -101,7 +101,8 @@ class DebugLogger {
       model: null,
       phase: null,
       connectionState: 'idle',
-      audioSummary: null
+      audioSummary: null,
+      studyMode: null
     };
     this.hasUnreadIssue = false;
     this.issueCount = 0;
@@ -232,7 +233,8 @@ class DebugLogger {
             snap.eff === 'slow-2g';
           const sig = `${snap.type || ''}:${snap.eff || ''}:${degraded ? 'deg' : 'ok'}`;
           const now = this._nowPerfMs();
-          if (sig === this._lastNetSig || now - this._lastNetLogPerfMs < 2500) return;
+          const minIntervalMs = degraded ? 2500 : 5000;
+          if (sig === this._lastNetSig || now - this._lastNetLogPerfMs < minIntervalMs) return;
           this._lastNetSig = sig;
           this._lastNetLogPerfMs = now;
           this.log(
@@ -445,12 +447,20 @@ class DebugLogger {
       e.event === 'word_graded_ai' ||
       e.event === 'word_graded_heuristic_fallback' ||
       e.event === 'utterance_audio_replayed' ||
+      e.event === 'rest_asr_fallback_succeeded' ||
+      e.event === 'rest_asr_fallback_no_speech' ||
+      e.event === 'rest_asr_fallback_failed' ||
+      e.event === 'mic_signal_low_reacquire' ||
+      e.event === 'transport_connect_abort_fallback' ||
+      e.event === 'reconnect_woke_on_network' ||
       e.event === 'repeat_last_prompt' ||
       e.event === 'no_reply_timer_fired' ||
       e.event === 'mic_acquired' ||
       e.event === 'audio_device_changed' ||
       e.event === 'mic_track_event' ||
-      e.event.startsWith('network_') ||
+      e.event === 'network_offline' ||
+      e.event === 'network_online' ||
+      e.event === 'network_degraded' ||
       e.event.startsWith('media_session_')
     );
   }
@@ -478,6 +488,7 @@ class DebugLogger {
     let fallbackModel = null;
     let fallbackWord = null;
     let fallbackAudio = null;
+    let fallbackStudyMode = null;
     for (let i = this.entries.length - 1; i >= 0; i--) {
       const e = this.entries[i];
       if (!fallbackModel && e.model) fallbackModel = e.model;
@@ -485,7 +496,10 @@ class DebugLogger {
       if (!fallbackAudio && e.event === 'mic_acquired' && e.summary) {
         fallbackAudio = e.summary.replace(/^Microphone ready:\s*/, '');
       }
-      if (fallbackModel && fallbackWord && fallbackAudio) break;
+      if (!fallbackStudyMode && e.data && e.data.studyMode) {
+        fallbackStudyMode = e.data.studyMode;
+      }
+      if (fallbackModel && fallbackWord && fallbackAudio && fallbackStudyMode) break;
     }
 
     const rawAudio = this.context.audioSummary || '';
@@ -493,12 +507,16 @@ class DebugLogger {
       rawAudio && !rawAudio.includes('Not initialized')
         ? rawAudio
         : fallbackAudio || rawAudio || 'not initialized';
+    const rawMode = this.context.studyMode || fallbackStudyMode || 'mixed';
 
     return {
       version: APP_VERSION,
       totalEntries: this.entries.length,
       wordCompletedCount: countEvent('word_completed'),
       utteranceReplayCount: countEvent('utterance_audio_replayed'),
+      restAsrRecoveredCount: countEvent('rest_asr_fallback_succeeded'),
+      restAsrNoSpeechCount: countEvent('rest_asr_fallback_no_speech'),
+      micReacquireCount: countEvent('mic_signal_low_reacquire'),
       stalledContinueCount: countEvent('stalled_turn_socket_continue'),
       wedgedAsrCount: countEvent('wedged_asr_socket_refresh'),
       setupTimeoutCount: countEvent('ws_setup_timeout'),
@@ -511,6 +529,7 @@ class DebugLogger {
       activeModel: this.context.model || fallbackModel || 'none',
       activeWord: this.context.wordLabel || fallbackWord || 'none',
       audioSummary: effectiveAudio,
+      studyMode: rawMode,
       connectionState: this.context.connectionState || 'idle',
       networkSummary: formatNetworkSummary()
     };
@@ -522,6 +541,7 @@ class DebugLogger {
   formatForGemini(maxTimelineEntries = 130, maxTotalChars = 17800) {
     const stats = this.getSummaryStats();
     const ua = typeof navigator !== 'undefined' ? navigator.userAgent : 'unknown';
+    const studyModeLabel = stats.studyMode === 'new_only' ? 'New Words Only' : 'Mixed (Due + New)';
 
     const lines = [
       '## Mandarin Driving Tutor — Gemini Diagnostic Log',
@@ -530,10 +550,11 @@ class DebugLogger {
       `- **User Agent:** ${ua}`,
       `- **Network:** ${stats.networkSummary}`,
       `- **Audio Pipeline:** ${stats.audioSummary}`,
+      `- **Study Mode:** ${studyModeLabel}`,
       `- **Active / Last Model:** ${stats.activeModel}`,
       `- **Current / Last Word:** ${stats.activeWord}${this.context.wordPrompt ? ` ("${this.context.wordPrompt}")` : ''}`,
       `- **Connection State:** ${stats.connectionState} (Phase: ${this.context.phase || 'n/a'})`,
-      `- **Session Health (${stats.totalEntries} events):** Words=${stats.wordCompletedCount} | Auto-Replays=${stats.utteranceReplayCount} | Stalled-Continues=${stats.stalledContinueCount} | Wedged-ASR=${stats.wedgedAsrCount} | Setup-Timeouts=${stats.setupTimeoutCount} | Offline=${stats.offlineDropCount} | WS-Closes=${stats.unexpectedCloseCount} | Errors=${stats.errorCount}`
+      `- **Session Health (${stats.totalEntries} events):** Words=${stats.wordCompletedCount} | Rest-ASR=${stats.restAsrRecoveredCount} | Rest-NoSpeech=${stats.restAsrNoSpeechCount} | Mic-Reacq=${stats.micReacquireCount} | Auto-Replays=${stats.utteranceReplayCount} | Stalled-Continues=${stats.stalledContinueCount} | Wedged-ASR=${stats.wedgedAsrCount} | Setup-Timeouts=${stats.setupTimeoutCount} | Offline=${stats.offlineDropCount} | WS-Closes=${stats.unexpectedCloseCount} | Errors=${stats.errorCount}`
     ];
 
     if (stats.lastUnexpectedClose) {

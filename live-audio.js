@@ -1,7 +1,7 @@
 /**
  * Gemini Live WebSocket + WebAudio PCM 16kHz/24kHz Streaming Engine (`live-audio.js`)
  *
- * Key architectural guarantees (v28):
+ * Key architectural guarantees (v29):
  * 1. Fresh WebSocket connection per vocabulary word (zero multi-word context drift).
  * 2. ZERO `tools` / `functionDeclarations` on the Live Audio WebSocket:
  *    Uses deterministic spoken sign-off phrases (`「好，我們看下一題！」`, `「好，我們跳過這題！」`,
@@ -19,8 +19,8 @@
  * 5. Clean Bluetooth Call / MediaSession Anchor for car steering-wheel Previous & Next buttons.
  */
 
-import { debugLogger, getNetworkSnapshot } from './debug-logger.js?v=28';
-import { numberedPinyinToToneMarks } from './pinyin-utils.js?v=28';
+import { debugLogger, getNetworkSnapshot } from './debug-logger.js?v=29';
+import { numberedPinyinToToneMarks } from './pinyin-utils.js?v=29';
 
 const LIVE_WS_ENDPOINT =
   'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent';
@@ -1274,7 +1274,7 @@ export class GeminiLiveVoicePipeline {
             rawRms: Number(rawRms.toFixed(4)),
             threshold: Number(speechStartThreshold.toFixed(4)),
             ...(padQuietFrames > 0 ? { padQuietFrames } : {}),
-            ...(!wsOpenNow ? { wsOpen: false } : {})
+            ...(!wsOpenNow ? { wsOpen: false } : !this.wsSetupCompleted ? { wsSetup: false } : {})
           });
           this._emitState('listening', 'Hearing your Mandarin...');
         }
@@ -1610,25 +1610,8 @@ export class GeminiLiveVoicePipeline {
       return;
     }
 
-    this._flushAudioStreamEnd(this.ws);
     const wsBufferedBytes = this.ws ? this.ws.bufferedAmount || 0 : 0;
-
-    debugLogger.log('info', 'user_turn_committed', `Committed user turn (${reason})`, {
-      expect: this.turnExpectation,
-      segs: this.speechSegmentsInTurn,
-      voicedMs: this.lastCommittedVoicedMs,
-      ...telemetryExtra,
-      chunksSent,
-      interimCount,
-      ...(wsBufferedBytes > 0 ? { wsBufferedBytes, net: getNetworkSnapshot() } : {}),
-      micStats
-    });
-
-    this._emitState(
-      'connecting',
-      isManualDone ? 'Sent — waiting for Tutor...' : 'Processing your Mandarin...'
-    );
-    this._clearTurnTimers();
+    this._flushAudioStreamEnd(this.ws);
 
     const netNow = getNetworkSnapshot();
     const rttMs = typeof netNow?.rttMs === 'number' ? netNow.rttMs : 0;
@@ -1642,6 +1625,25 @@ export class GeminiLiveVoicePipeline {
       : hadUserSpeech || liveTranscriptSnapshot
       ? 2800 + rttExtraMs
       : 2000 + Math.round(rttExtraMs * 0.5);
+
+    debugLogger.log('info', 'user_turn_committed', `Committed user turn (${reason})`, {
+      expect: this.turnExpectation,
+      segs: this.speechSegmentsInTurn,
+      voicedMs: this.lastCommittedVoicedMs,
+      ...telemetryExtra,
+      chunksSent,
+      interimCount,
+      recoveryWaitMs,
+      ...(wsBufferedBytes > 0 ? { wsBufferedBytes } : {}),
+      ...(isSlowCellular || wsBufferedBytes > 0 ? { net: netNow } : {}),
+      micStats
+    });
+
+    this._emitState(
+      'connecting',
+      isManualDone ? 'Sent — waiting for Tutor...' : 'Processing your Mandarin...'
+    );
+    this._clearTurnTimers();
 
     this._armNoReplyTimer(recoveryWaitMs, recoveryReasonTag, micStats);
 
@@ -1749,18 +1751,26 @@ export class GeminiLiveVoicePipeline {
           .trim();
 
         const elapsedMs = Math.round(performance.now() - startMs);
+        const wavKB = Number(((wavBase64.length * 0.75) / 1024).toFixed(1));
         if (
           !rawText ||
           /^NONE\.?$/i.test(rawText) ||
           (!/[\u4e00-\u9fff]/.test(rawText) && !/[a-zA-Z]{2,}/.test(rawText))
         ) {
-          return { ok: true, transcript: '', model: modelName.replace(/^models\//, ''), elapsedMs };
+          return {
+            ok: true,
+            transcript: '',
+            model: modelName.replace(/^models\//, ''),
+            elapsedMs,
+            wavKB
+          };
         }
         return {
           ok: true,
           transcript: rawText,
           model: modelName.replace(/^models\//, ''),
-          elapsedMs
+          elapsedMs,
+          wavKB
         };
       } catch (err) {
         lastErr = err?.message || String(err);
@@ -1768,7 +1778,30 @@ export class GeminiLiveVoicePipeline {
         clearTimeout(timer);
       }
     }
-    return { ok: false, error: lastErr };
+    return {
+      ok: false,
+      error: lastErr,
+      elapsedMs: Math.round(performance.now() - startMs),
+      wavKB: Number(((wavBase64.length * 0.75) / 1024).toFixed(1))
+    };
+  }
+
+  _getMicTrackSnapshot() {
+    try {
+      const track =
+        this.micStream && typeof this.micStream.getAudioTracks === 'function'
+          ? this.micStream.getAudioTracks()[0]
+          : null;
+      if (!track) return null;
+      return {
+        label: track.label || this.activeMicInfo?.label || 'unknown',
+        readyState: track.readyState,
+        muted: Boolean(track.muted),
+        enabled: Boolean(track.enabled)
+      };
+    } catch (_) {
+      return null;
+    }
   }
 
   _recoverStalledTurnOnFreshSocket(triggerReason = 'no_reply_auto_continue', micStats = null) {
@@ -1851,6 +1884,7 @@ export class GeminiLiveVoicePipeline {
       // Alternate cleanly between primary (0) and secondary (1) after 2+ wedged refreshes so we never get stuck on one model
       const rotationOffset =
         this.consecutiveWedgedRefreshes >= 2 ? (this.consecutiveWedgedRefreshes - 1) % 2 : 0;
+      const micTrack = stats && stats.rawMaxRms < 0.05 ? this._getMicTrackSnapshot() : null;
 
       debugLogger.log(
         'warn',
@@ -1862,6 +1896,7 @@ export class GeminiLiveVoicePipeline {
           rotationOffset,
           voicedMs: this.lastCommittedVoicedMs,
           micStats: stats,
+          ...(micTrack ? { micTrack } : {}),
           net: getNetworkSnapshot()
         }
       );
@@ -1890,7 +1925,12 @@ export class GeminiLiveVoicePipeline {
               'info',
               'rest_asr_fallback_succeeded',
               `REST WAV ASR recovered speech via ${restRes.model} in ${restRes.elapsedMs}ms: ${restRes.transcript}`,
-              { chunks: savedChunks.length, elapsedMs: restRes.elapsedMs, model: restRes.model }
+              {
+                chunks: savedChunks.length,
+                wavKB: restRes.wavKB,
+                elapsedMs: restRes.elapsedMs,
+                model: restRes.model
+              }
             );
             this.tutorTurnActive = true;
             this._emitState('connecting', 'Tutor responding...');
@@ -1904,14 +1944,20 @@ export class GeminiLiveVoicePipeline {
               'warn',
               'rest_asr_fallback_no_speech',
               `REST WAV ASR confirmed no intelligible speech (${restRes.elapsedMs}ms); refreshing listening link`,
-              { chunks: savedChunks.length, elapsedMs: restRes.elapsedMs, micStats: stats }
+              {
+                chunks: savedChunks.length,
+                wavKB: restRes.wavKB,
+                elapsedMs: restRes.elapsedMs,
+                micStats: stats
+              }
             );
             if (stats && stats.frames >= 40 && stats.rawMaxRms < 0.05 && this.micStream) {
+              const trackSnap = this._getMicTrackSnapshot();
               debugLogger.log(
                 'warn',
                 'mic_signal_low_reacquire',
                 `Mic signal dropped near-silent (maxRms=${stats.rawMaxRms}); re-acquiring Bluetooth/mic hardware`,
-                { micStats: stats }
+                { micStats: stats, ...(trackSnap ? { micTrack: trackSnap } : {}) }
               );
               this.initAudioHardware(true).catch(() => {});
             }
@@ -1925,7 +1971,18 @@ export class GeminiLiveVoicePipeline {
             );
           }
 
-          // REST unavailable / timed out -> fall back to paced Case 2B WebSocket PCM replay
+          // REST unavailable / timed out -> log why and fall back to paced Case 2B WebSocket PCM replay
+          debugLogger.log(
+            'warn',
+            'rest_asr_fallback_failed',
+            `REST WAV ASR unavailable (${restRes?.error || 'unknown'}); falling back to paced WebSocket replay`,
+            {
+              chunks: savedChunks.length,
+              ...(restRes?.wavKB ? { wavKB: restRes.wavKB } : {}),
+              ...(restRes?.elapsedMs ? { elapsedMs: restRes.elapsedMs } : {}),
+              net: getNetworkSnapshot()
+            }
+          );
           this.pendingCommittedReplayChunks = savedChunks;
           this._emitState('connecting', 'Resending your speech...');
           return this._openSocketWithFallbacks(

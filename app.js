@@ -14,12 +14,12 @@
  */
 
 import { computeDeterministicScore, computeFsrsV5, scoreLabel } from './fsrs.js';
-import { APP_VERSION, debugLogger } from './debug-logger.js?v=28';
+import { APP_VERSION, debugLogger } from './debug-logger.js?v=29';
 import {
   ENABLE_USER_ASK_BACK_FLOW,
   GeminiLiveVoicePipeline
-} from './live-audio.js?v=28';
-import { numberedPinyinToToneMarks } from './pinyin-utils.js?v=28';
+} from './live-audio.js?v=29';
+import { numberedPinyinToToneMarks } from './pinyin-utils.js?v=29';
 import { SAMPLE_TAIWAN_BATCH } from './sample-vocab.js';
 
 function escapeRegExp(str = '') {
@@ -944,6 +944,7 @@ export class MandarinTutorApp {
 
   syncStudyModeUi() {
     const mode = this.getStudyMode();
+    debugLogger.setContext({ studyMode: mode });
     const isNewOnly = mode === 'new_only';
     const batchSize = Number(localStorage.getItem(STORAGE_KEYS.BATCH_SIZE) || 20);
     const newPct = Math.max(0, Math.min(100, Number(localStorage.getItem(STORAGE_KEYS.NEW_RATIO) || 10)));
