@@ -1,12 +1,12 @@
-const CACHE_NAME = 'tw-mandarin-tutor-v27';
+const CACHE_NAME = 'tw-mandarin-tutor-v28';
 const ASSETS = [
   './',
   './index.html',
-  './index.css?v=27',
-  './app.js?v=27',
-  './live-audio.js?v=27',
-  './debug-logger.js?v=27',
-  './pinyin-utils.js?v=27',
+  './index.css?v=28',
+  './app.js?v=28',
+  './live-audio.js?v=28',
+  './debug-logger.js?v=28',
+  './pinyin-utils.js?v=28',
   './fsrs.js',
   './sample-vocab.js',
   './manifest.json',

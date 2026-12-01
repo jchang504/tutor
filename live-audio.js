@@ -1,7 +1,7 @@
 /**
  * Gemini Live WebSocket + WebAudio PCM 16kHz/24kHz Streaming Engine (`live-audio.js`)
  *
- * Key architectural guarantees (v27):
+ * Key architectural guarantees (v28):
  * 1. Fresh WebSocket connection per vocabulary word (zero multi-word context drift).
  * 2. ZERO `tools` / `functionDeclarations` on the Live Audio WebSocket:
  *    Uses deterministic spoken sign-off phrases (`「好，我們看下一題！」`, `「好，我們跳過這題！」`,
@@ -9,21 +9,73 @@
  *    generation run asynchronously over standard REST JSON after the word ends!
  * 3. Driving Cellular & VAD Resilience:
  *    - Pre-speech 400ms clean digital-silence baseline + 500ms local pre-roll ring buffer.
+ *    - Strict `wsSetupCompleted` gate so live mic audio is NEVER sent before `setupComplete`.
  *    - Patient mid-sentence hesitation endpointing (~2.5–2.6s when halfway through a thought,
  *      paired with server `END_SENSITIVITY_LOW` + `silenceDurationMs: 2000`) so learners aren't cut off.
- *    - RTT-aware turn recovery timers & fast-fail on transport-offline timeouts (`openMs === null`)
- *      with instant network-recovery wake-up so cellular handoffs / dead zones self-heal smoothly.
- *    - Paced 16kHz PCM utterance replay with in-flight protection + watchdog-backed Repeat/Hint commands.
+ *    - RTT-aware turn recovery timers, REST WAV transcription fallback when Live ASR stalls,
+ *      auto-reacquire if Bluetooth mic drops silent, and fast-fail on transport-offline timeouts.
  * 4. Context-preserving Repeat (`repeatLastTutorPrompt`): repeats ONLY the tutor's last spoken prompt
  *    or follow-up question on a guaranteed clean socket (with automatic retry & TTS fallback).
  * 5. Clean Bluetooth Call / MediaSession Anchor for car steering-wheel Previous & Next buttons.
  */
 
-import { debugLogger, getNetworkSnapshot } from './debug-logger.js?v=27';
-import { numberedPinyinToToneMarks } from './pinyin-utils.js?v=27';
+import { debugLogger, getNetworkSnapshot } from './debug-logger.js?v=28';
+import { numberedPinyinToToneMarks } from './pinyin-utils.js?v=28';
 
 const LIVE_WS_ENDPOINT =
   'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent';
+
+/**
+ * Wraps an array of base64-encoded 16kHz mono PCM16 chunks into a valid base64 RIFF/WAVE file
+ * so Gemini REST `generateContent` can transcribe buffered speech deterministically when Live ASR stalls.
+ */
+export function encodePcm16ChunksToWavBase64(base64Chunks = [], sampleRate = 16000) {
+  const decoded = [];
+  let totalDataBytes = 0;
+  for (const b64 of Array.isArray(base64Chunks) ? base64Chunks : []) {
+    if (!b64 || typeof b64 !== 'string') continue;
+    try {
+      const bin = atob(b64);
+      const u8 = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+      decoded.push(u8);
+      totalDataBytes += u8.length;
+    } catch (_) {}
+  }
+  if (totalDataBytes === 0) return '';
+
+  const wav = new Uint8Array(44 + totalDataBytes);
+  const view = new DataView(wav.buffer);
+  const writeStr = (offset, str) => {
+    for (let i = 0; i < str.length; i++) view.setUint8(offset + i, str.charCodeAt(i));
+  };
+
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + totalDataBytes, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true); // PCM chunk size
+  view.setUint16(20, 1, true); // PCM format
+  view.setUint16(22, 1, true); // mono
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true); // byte rate
+  view.setUint16(32, 2, true); // block align
+  view.setUint16(34, 16, true); // bits per sample
+  writeStr(36, 'data');
+  view.setUint32(40, totalDataBytes, true);
+
+  let offset = 44;
+  for (const chunk of decoded) {
+    wav.set(chunk, offset);
+    offset += chunk.length;
+  }
+
+  let binary = '';
+  for (let i = 0; i < wav.length; i += 0x8000) {
+    binary += String.fromCharCode.apply(null, wav.subarray(i, i + 0x8000));
+  }
+  return btoa(binary);
+}
 
 // 1600 samples @ 16kHz (3200 zero bytes) = exact 100ms frame of pure digital silence
 const ZERO_PCM16_100MS_BASE64 = btoa('\0'.repeat(3200));
@@ -590,6 +642,7 @@ export class GeminiLiveVoicePipeline {
     this.reconnectAttempts = 0;
     this.maxReconnectAttempts = 6;
     this.isReconnecting = false;
+    this.wsSetupCompleted = false;
     this.pendingReconnectArgs = null;
     this.connectionState = 'idle';
 
@@ -1385,7 +1438,7 @@ export class GeminiLiveVoicePipeline {
       this.currentTurnPcmChunks.push(pcm16Base64);
     }
 
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN && this.wsSetupCompleted) {
       if (this.unsentLivePcmQueue.length > 0) {
         const queued = this.unsentLivePcmQueue.splice(0, this.unsentLivePcmQueue.length);
         for (const qChunk of queued) {
@@ -1394,7 +1447,7 @@ export class GeminiLiveVoicePipeline {
       }
       this._sendRawAudioChunkOnSocket(this.ws, pcm16Base64);
     } else if (this.unsentLivePcmQueue.length < 300) {
-      // Socket is mid-reconnect while the driver is speaking -> queue locally so 0ms of speech is lost!
+      // Socket is mid-reconnect or awaiting setupComplete while the driver is speaking -> queue locally so 0ms of speech is lost!
       this.unsentLivePcmQueue.push(pcm16Base64);
     }
   }
@@ -1492,7 +1545,7 @@ export class GeminiLiveVoicePipeline {
       }
     }
 
-    const wsOpen = Boolean(this.ws && this.ws.readyState === WebSocket.OPEN);
+    const wsOpen = Boolean(this.ws && this.ws.readyState === WebSocket.OPEN && this.wsSetupCompleted);
     const recordedChunks = this.currentTurnPcmChunks.slice();
     const chunksSent = this.sentAudioChunksInTurn;
     const interimCount = this.turnInterimCount;
@@ -1636,6 +1689,88 @@ export class GeminiLiveVoicePipeline {
    * 3. If replay was already attempted and still produced 0 ASR text (e.g. wind/cough), refreshes
    *    the socket (`Case 3`) while keeping local mic capture live so the next attempt is heard cleanly.
    */
+  async _transcribeBufferedPcmWithRest(pcmChunks = []) {
+    const apiKey = (this.lastLiveConfig && this.lastLiveConfig.apiKey ? this.lastLiveConfig.apiKey : '').trim();
+    if (!apiKey || typeof fetch !== 'function' || !Array.isArray(pcmChunks) || pcmChunks.length < 4) {
+      return { ok: false, error: 'rest_asr_unavailable' };
+    }
+
+    const wavBase64 = encodePcm16ChunksToWavBase64(pcmChunks, 16000);
+    if (!wavBase64) {
+      return { ok: false, error: 'empty_wav' };
+    }
+
+    const startMs = performance.now();
+    const models = ['models/gemini-2.5-flash', 'models/gemini-flash-lite-latest'];
+    const promptText =
+      'Transcribe the speaker\'s Taiwanese Mandarin (Traditional Chinese) speech in this audio verbatim. ' +
+      'Return ONLY the spoken Traditional Chinese text with normal punctuation (keep any English word the speaker actually said). ' +
+      'If the audio contains only background noise, road noise, breathing, or silence with no intelligible speech, return exactly NONE.';
+
+    let lastErr = 'rest_asr_failed';
+    for (const modelName of models) {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(new Error(`rest_asr_timeout (${modelName})`)), 4200);
+      try {
+        const generationConfig = { temperature: 0 };
+        if (modelName.includes('2.5')) {
+          generationConfig.thinkingConfig = { thinkingBudget: 0 };
+        }
+        const resp = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/${modelName}:generateContent?key=${encodeURIComponent(apiKey)}`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              contents: [
+                {
+                  role: 'user',
+                  parts: [
+                    { inlineData: { mimeType: 'audio/wav', data: wavBase64 } },
+                    { text: promptText }
+                  ]
+                }
+              ],
+              generationConfig
+            }),
+            signal: ctrl.signal
+          }
+        );
+        if (!resp.ok) {
+          lastErr = `HTTP ${resp.status} on ${modelName}`;
+          if (resp.status === 401 || resp.status === 403) break;
+          continue;
+        }
+        const data = await resp.json();
+        const rawText = (
+          data?.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('') || ''
+        )
+          .replace(/^["'「『\s]+|["'」』\s]+$/g, '')
+          .trim();
+
+        const elapsedMs = Math.round(performance.now() - startMs);
+        if (
+          !rawText ||
+          /^NONE\.?$/i.test(rawText) ||
+          (!/[\u4e00-\u9fff]/.test(rawText) && !/[a-zA-Z]{2,}/.test(rawText))
+        ) {
+          return { ok: true, transcript: '', model: modelName.replace(/^models\//, ''), elapsedMs };
+        }
+        return {
+          ok: true,
+          transcript: rawText,
+          model: modelName.replace(/^models\//, ''),
+          elapsedMs
+        };
+      } catch (err) {
+        lastErr = err?.message || String(err);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    return { ok: false, error: lastErr };
+  }
+
   _recoverStalledTurnOnFreshSocket(triggerReason = 'no_reply_auto_continue', micStats = null) {
     if (
       !this.isActive ||
@@ -1710,19 +1845,20 @@ export class GeminiLiveVoicePipeline {
         Boolean(stats && stats.rawMaxRms >= 0.055 && this.lastCommittedVoicedMs >= 300));
 
     if (canReplaySavedAudio && this.currentWord && this.lastLiveConfig) {
-      this.pendingCommittedReplayChunks = this.lastCommittedPcmChunks;
+      const savedChunks = this.lastCommittedPcmChunks;
       this.lastCommittedPcmChunks = null;
       this.consecutiveWedgedRefreshes += 1;
-      // Rotate to fallback model after 2 consecutive wedged ASR refreshes in case a backend instance is stuck
-      const rotationOffset = this.consecutiveWedgedRefreshes >= 2 ? 1 : 0;
+      // Alternate cleanly between primary (0) and secondary (1) after 2+ wedged refreshes so we never get stuck on one model
+      const rotationOffset =
+        this.consecutiveWedgedRefreshes >= 2 ? (this.consecutiveWedgedRefreshes - 1) % 2 : 0;
 
       debugLogger.log(
         'warn',
         'wedged_asr_socket_refresh',
-        `Audible speech produced 0 ASR text (${triggerReason}); replaying ${this.pendingCommittedReplayChunks.length} buffered chunks on clean socket`,
+        `Audible speech produced 0 ASR text (${triggerReason}); recovering ${savedChunks.length} buffered chunks`,
         {
           triggerReason,
-          replayChunks: this.pendingCommittedReplayChunks.length,
+          replayChunks: savedChunks.length,
           rotationOffset,
           voicedMs: this.lastCommittedVoicedMs,
           micStats: stats,
@@ -1733,14 +1869,72 @@ export class GeminiLiveVoicePipeline {
       this.listeningForUser = false;
       this.isReconnecting = true;
       this._closeRawSocketOnly();
-      this._emitState('connecting', 'Resending your speech...');
+      this._emitState('connecting', 'Processing your Mandarin...');
 
-      this._openSocketWithFallbacks(
-        this.currentWord,
-        this.lastLiveConfig,
-        this.wordTurns.length > 0,
-        rotationOffset
-      )
+      // Try fast deterministic REST WAV transcription FIRST so Live VAD hiccups never block the conversation;
+      // fall back to paced Case 2B WebSocket audio replay if REST is unavailable!
+      this._transcribeBufferedPcmWithRest(savedChunks)
+        .then((restRes) => {
+          if (!this.isActive || this.wordTerminalActionLocked || this.pendingActionAfterPlayback) {
+            this.isReconnecting = false;
+            return null;
+          }
+          if (restRes && restRes.ok && restRes.transcript) {
+            this.consecutiveWedgedRefreshes = 0;
+            this.utteranceReplayAttempts = 0;
+            this.pendingCommittedReplayChunks = null;
+            this.wordTurns.push({ role: 'user', text: restRes.transcript });
+            this.onTranscript('user', restRes.transcript);
+            this.onTranscript('turn_end', '');
+            debugLogger.log(
+              'info',
+              'rest_asr_fallback_succeeded',
+              `REST WAV ASR recovered speech via ${restRes.model} in ${restRes.elapsedMs}ms: ${restRes.transcript}`,
+              { chunks: savedChunks.length, elapsedMs: restRes.elapsedMs, model: restRes.model }
+            );
+            this.tutorTurnActive = true;
+            this._emitState('connecting', 'Tutor responding...');
+            return this._openSocketWithFallbacks(this.currentWord, this.lastLiveConfig, true, 0);
+          }
+
+          if (restRes && restRes.ok && !restRes.transcript) {
+            this.pendingCommittedReplayChunks = null;
+            this.utteranceReplayAttempts = 0;
+            debugLogger.log(
+              'warn',
+              'rest_asr_fallback_no_speech',
+              `REST WAV ASR confirmed no intelligible speech (${restRes.elapsedMs}ms); refreshing listening link`,
+              { chunks: savedChunks.length, elapsedMs: restRes.elapsedMs, micStats: stats }
+            );
+            if (stats && stats.frames >= 40 && stats.rawMaxRms < 0.05 && this.micStream) {
+              debugLogger.log(
+                'warn',
+                'mic_signal_low_reacquire',
+                `Mic signal dropped near-silent (maxRms=${stats.rawMaxRms}); re-acquiring Bluetooth/mic hardware`,
+                { micStats: stats }
+              );
+              this.initAudioHardware(true).catch(() => {});
+            }
+            this.playChime('relisten');
+            this._beginListeningTurn('Didn’t catch that — please say that again', true);
+            return this._openSocketWithFallbacks(
+              this.currentWord,
+              this.lastLiveConfig,
+              this.wordTurns.length > 0,
+              0
+            );
+          }
+
+          // REST unavailable / timed out -> fall back to paced Case 2B WebSocket PCM replay
+          this.pendingCommittedReplayChunks = savedChunks;
+          this._emitState('connecting', 'Resending your speech...');
+          return this._openSocketWithFallbacks(
+            this.currentWord,
+            this.lastLiveConfig,
+            this.wordTurns.length > 0,
+            rotationOffset
+          );
+        })
         .then(() => {
           this.isReconnecting = false;
         })
@@ -1763,7 +1957,8 @@ export class GeminiLiveVoicePipeline {
 
     if (hadAudibleSpeechAttempt && this.currentWord && this.lastLiveConfig) {
       this.consecutiveWedgedRefreshes += 1;
-      const rotationOffset = this.consecutiveWedgedRefreshes >= 3 ? 1 : 0;
+      const rotationOffset =
+        this.consecutiveWedgedRefreshes >= 2 ? (this.consecutiveWedgedRefreshes - 1) % 2 : 0;
 
       debugLogger.log(
         'warn',
@@ -1777,6 +1972,15 @@ export class GeminiLiveVoicePipeline {
           net: getNetworkSnapshot()
         }
       );
+      if (stats && stats.frames >= 40 && stats.rawMaxRms < 0.05 && this.micStream) {
+        debugLogger.log(
+          'warn',
+          'mic_signal_low_reacquire',
+          `Mic signal dropped near-silent (maxRms=${stats.rawMaxRms}); re-acquiring Bluetooth/mic hardware`,
+          { micStats: stats }
+        );
+        this.initAudioHardware(true).catch(() => {});
+      }
       this.playChime('relisten');
       this.isReconnecting = true;
       this._closeRawSocketOnly();
@@ -2337,6 +2541,7 @@ export class GeminiLiveVoicePipeline {
     return new Promise((resolve, reject) => {
       this._closeRawSocketOnly();
       let setupCompleted = false;
+      this.wsSetupCompleted = false;
       let wsOpenMs = null;
       const connectStartMs = performance.now();
       this.hasUnflushedAudio = false;
@@ -2439,6 +2644,7 @@ export class GeminiLiveVoicePipeline {
 
           if (msg.setupComplete !== undefined) {
             setupCompleted = true;
+            this.wsSetupCompleted = true;
             clearTimeout(setupTimeout);
             const setupLatencyMs = Math.round(performance.now() - connectStartMs);
             debugLogger.log(
@@ -2565,30 +2771,23 @@ export class GeminiLiveVoicePipeline {
                 this._armNoReplyTimer(replayWaitMs, 'replay_no_reply', this.lastCommittedMicStats);
               };
 
-              if (replayChunks.length <= 28) {
-                for (const chunk of replayChunks) {
-                  this._sendRawAudioChunkOnSocket(ws, chunk);
+              // Pace replayed audio smoothly (4 chunks / 400ms of audio every 35ms) so server Live VAD
+              // processes the stream reliably instead of dropping a 0ms multi-second burst.
+              let idx = 0;
+              const sendNextBatch = () => {
+                this.replayPacerTimer = null;
+                if (!this.isActive || this.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
+                const end = Math.min(replayChunks.length, idx + 4);
+                for (; idx < end; idx++) {
+                  this._sendRawAudioChunkOnSocket(ws, replayChunks[idx]);
                 }
-                finishReplayStream();
-              } else {
-                // Pace long recordings (e.g. 5–10s sentences) in 16-chunk micro-batches every 15ms
-                // so we don't dump 400KB+ into a single 0ms WebSocket frame burst!
-                let idx = 0;
-                const sendNextBatch = () => {
-                  this.replayPacerTimer = null;
-                  if (!this.isActive || this.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
-                  const end = Math.min(replayChunks.length, idx + 16);
-                  for (; idx < end; idx++) {
-                    this._sendRawAudioChunkOnSocket(ws, replayChunks[idx]);
-                  }
-                  if (idx < replayChunks.length) {
-                    this.replayPacerTimer = setTimeout(sendNextBatch, 15);
-                  } else {
-                    finishReplayStream();
-                  }
-                };
-                sendNextBatch();
-              }
+                if (idx < replayChunks.length) {
+                  this.replayPacerTimer = setTimeout(sendNextBatch, 35);
+                } else {
+                  finishReplayStream();
+                }
+              };
+              sendNextBatch();
 
               resolve();
               return;
@@ -3498,6 +3697,7 @@ export class GeminiLiveVoicePipeline {
   _closeRawSocketOnly() {
     this._clearTurnTimers();
     this.hasUnflushedAudio = false;
+    this.wsSetupCompleted = false;
     if (this.ws) {
       try {
         this.ws.onclose = null;

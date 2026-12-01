@@ -14,7 +14,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;700&family=Noto+Sans+TC:wght@500;700&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./index.css?v=27" />
+  <link rel="stylesheet" href="./index.css?v=28" />
 </head>
 <body>
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
@@ -436,7 +436,7 @@
     </div>
   </div>
 
-  <script type="module" src="./app.js?v=27"></script>
+  <script type="module" src="./app.js?v=28"></script>
   <script>
     if ('serviceWorker' in navigator) {
       let refreshing = false;
@@ -448,7 +448,7 @@
         }
       });
       window.addEventListener('load', () => {
-        navigator.serviceWorker.register('./sw.js?v=27').then((reg) => {
+        navigator.serviceWorker.register('./sw.js?v=28').then((reg) => {
           reg.update().catch(() => {});
         }).catch(() => {});
       });
