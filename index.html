@@ -14,7 +14,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;700&family=Noto+Sans+TC:wght@500;700&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./index.css?v=31" />
+  <link rel="stylesheet" href="./index.css?v=32" />
 </head>
 <body>
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
@@ -84,13 +84,24 @@
             <button id="active-audio-pill" class="audio-pill-btn" type="button" title="Tap to configure Car Bluetooth / Speakerphone Audio">
               Audio: Car Bluetooth Media (A2DP)
             </button>
-            <div class="study-mode-toggle" role="group" aria-label="Study Mode">
-              <button id="btn-mode-mixed" class="study-mode-btn active" type="button" aria-pressed="true">
-                Mixed
+            <div class="stage-subbar-right">
+              <button
+                id="btn-blackout-screen"
+                class="blackout-pill-btn"
+                type="button"
+                disabled
+                title="Pure-black OLED screen saver that keeps Chrome & microphone live while driving"
+              >
+                Blackout
               </button>
-              <button id="btn-mode-new-only" class="study-mode-btn" type="button" aria-pressed="false">
-                New Only
-              </button>
+              <div class="study-mode-toggle" role="group" aria-label="Study Mode">
+                <button id="btn-mode-mixed" class="study-mode-btn active" type="button" aria-pressed="true">
+                  Mixed
+                </button>
+                <button id="btn-mode-new-only" class="study-mode-btn" type="button" aria-pressed="false">
+                  New Only
+                </button>
+              </div>
             </div>
           </div>
         </div>
@@ -273,18 +284,18 @@
             <option value="voice_comm">Phone Speakerphone Only (Ignore Bluetooth)</option>
           </select>
           <span class="field-hint">
-            <strong>Car Bluetooth Media (A2DP)</strong> keeps your phone in stereo Media mode so tutor audio plays through your car's <strong>BT Audio</strong> speakers (never phone speaker) with working car screen &amp; steering-wheel Back (repeat) / Forward (skip) buttons, using the phone's mic with a 90Hz road-noise filter. Switch to <strong>Bluetooth Call (HFP)</strong> only if wearing earbuds with your phone in a pocket.
+            <strong>Car Bluetooth Media (A2DP)</strong> explicitly picks your phone's built-in mic (<code>AEC=false, NS=false, AGC=false</code>) so your car stays on <strong>BT Audio</strong> stereo speakers with the English prompt &amp; Back/Forward buttons instead of switching to "Call in Progress...". If your car still triggers Phone Call mode, temporarily toggle off <strong>Phone calls</strong> under your car's Bluetooth settings on Pixel (keeping <strong>Media audio</strong> on).
           </span>
         </div>
 
         <div class="field-group">
           <label for="input-screen-behavior">Phone Screen Behavior While Driving</label>
           <select id="input-screen-behavior">
-            <option value="allow_screen_off" selected>Allow Screen Off (Recommended with Car Display — Saves Battery)</option>
-            <option value="keep_awake">Keep Phone Screen On (Wake Lock)</option>
+            <option value="keep_awake" selected>Keep Screen On + OLED Blackout (Recommended — Mic Stays Live)</option>
+            <option value="allow_screen_off">Allow Screen Lock (Note: Android 14–16 Mutes Chrome Mic)</option>
           </select>
           <span class="field-hint">
-            Keeps audio &amp; car controls active when the screen turns off. For best screen-off mic reliability on Android/Pixel, set Chrome's battery usage to <strong>Unrestricted</strong> (Settings &rarr; Apps &rarr; Chrome &rarr; App battery usage).
+            Android 14–16 mutes Chrome's microphone when the phone locks. Keep this on <strong>Keep Screen On</strong> and tap the <strong>Blackout</strong> button while driving for a pure-black OLED screen (near-zero screen power &amp; zero glare, double-tap anywhere to wake) while your mic stays 100% live.
           </span>
         </div>
 
@@ -505,7 +516,22 @@
     </div>
   </div>
 
-  <script type="module" src="./app.js?v=31"></script>
+  <!-- Pure-#000000 OLED Blackout Overlay (keeps Chrome foreground & mic active with near-zero OLED power) -->
+  <div
+    id="oled-blackout-overlay"
+    class="oled-blackout-overlay hidden"
+    role="dialog"
+    aria-modal="true"
+    aria-label="OLED Blackout Screen"
+  >
+    <div id="oled-blackout-hint" class="oled-blackout-hint">
+      <span>OLED Blackout Active · Mic Live</span>
+      <span>Double-tap anywhere to wake screen</span>
+      <span id="oled-blackout-status" class="oled-blackout-status"></span>
+    </div>
+  </div>
+
+  <script type="module" src="./app.js?v=32"></script>
   <script>
     if ('serviceWorker' in navigator) {
       let refreshing = false;
@@ -517,7 +543,7 @@
         }
       });
       window.addEventListener('load', () => {
-        navigator.serviceWorker.register('./sw.js?v=31').then((reg) => {
+        navigator.serviceWorker.register('./sw.js?v=32').then((reg) => {
           reg.update().catch(() => {});
         }).catch(() => {});
       });

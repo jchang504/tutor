@@ -20,8 +20,8 @@
  *    Back (repeat last prompt) & Forward (skip word) controls and screen-off background operation.
  */
 
-import { debugLogger, getNetworkSnapshot } from './debug-logger.js?v=31';
-import { numberedPinyinToToneMarks } from './pinyin-utils.js?v=31';
+import { debugLogger, getNetworkSnapshot } from './debug-logger.js?v=32';
+import { numberedPinyinToToneMarks } from './pinyin-utils.js?v=32';
 
 const LIVE_WS_ENDPOINT =
   'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent';
@@ -544,11 +544,15 @@ export class GeminiLiveVoicePipeline {
     this.micStream = null;
     this.micSourceNode = null;
     this.micHighpassNode = null;
+    this.micGainNode = null;
     this.workletNode = null;
     this.workletLoaded = false;
     this.deviceChangeBound = false;
     this._micAcquirePromise = null;
     this.trackEndedRecoveryTimer = null;
+    this.screenOffProbeTimer = null;
+    this.phase1KickoffTimer = null;
+    this.phase1KickoffRetries = 0;
     this.micReacquirePendingOnVisible = false;
     this.mediaAnchorAudio = null;
     this.mediaAnchorBlobUrl = null;
@@ -797,15 +801,24 @@ export class GeminiLiveVoicePipeline {
   }
 
   _pickAutoDeviceIdForMode(inputs = [], mode = this.audioRoutingMode) {
-    // In `car_a2dp` mode, NEVER pass an explicit `deviceId` (like `"Speakerphone"` or `"Bluetooth headset"`):
-    // On Android Chrome (`AudioManagerAndroid.setDevice`), requesting `"Speakerphone"` explicitly enables
-    // phone speakerphone routing, and requesting `"Bluetooth headset"` opens HFP/SCO which suspends A2DP!
-    // Leaving `deviceId` unset with `echoCancellation: false` keeps Android in `MODE_NORMAL` (`STREAM_MUSIC`)
-    // so tutor audio plays over Car Bluetooth A2DP stereo speakers while capturing from the phone's built-in mic!
-    if (mode === 'car_a2dp') {
-      return null;
-    }
     if (!Array.isArray(inputs) || inputs.length === 0) return null;
+    if (mode === 'car_a2dp') {
+      // On Android Chrome, leaving `deviceId` unset ("Default") automatically selects `"Bluetooth headset"`
+      // when connected to a car — opening Bluetooth HFP/SCO and forcing the car display into "Call in Progress..."!
+      // Instead, explicitly pick the phone's built-in non-Bluetooth mic (`Speakerphone` or other local mic)
+      // while keeping AEC=false, NS=false, AGC=false so Android stays in MODE_NORMAL (`BT Audio` A2DP stereo)!
+      const spk = inputs.find((d) => /speakerphone/i.test(d.label) && !isBluetoothAudioDeviceLabel(d.label));
+      if (spk && spk.deviceId && spk.deviceId !== 'default') return spk.deviceId;
+      const nonBtLocal = inputs.find(
+        (d) =>
+          d.deviceId &&
+          d.deviceId !== 'default' &&
+          d.deviceId !== 'communications' &&
+          !isBluetoothAudioDeviceLabel(d.label) &&
+          !/earpiece/i.test(d.label)
+      );
+      return nonBtLocal ? nonBtLocal.deviceId : null;
+    }
     if (mode === 'bluetooth_hfp') {
       const bt = inputs.find((d) => isBluetoothAudioDeviceLabel(d.label));
       if (bt) return bt.deviceId;
@@ -821,17 +834,17 @@ export class GeminiLiveVoicePipeline {
       targetDeviceId && targetDeviceId !== 'auto' ? { deviceId: { exact: targetDeviceId } } : {};
 
     if (this.audioRoutingMode === 'car_a2dp') {
-      // Keep Android Chrome in `AudioManager.MODE_NORMAL` (`STREAM_MUSIC`) so:
-      // 1. Tutor audio plays through Car Bluetooth Media (`BT Audio` / A2DP) stereo speakers instead of phone speaker!
-      // 2. Car display stays actively PLAYING (not suspended at 0:00) so Back/Forward/Play buttons work!
-      // 3. Phone's built-in mic captures cleanly with zero HFP/SCO delay (safe from echo because our pipeline
-      //    is strictly half-duplex and gates mic during playback + 350ms cabin reverb decay!).
+      // Disable ALL THREE WebRTC voice-call flags (`echoCancellation`, `noiseSuppression`, `autoGainControl`)
+      // + select the phone's built-in mic so Android Chrome stays strictly in `AudioManager.MODE_NORMAL` (`STREAM_MUSIC`):
+      // 1. Car stays on `BT Audio` (A2DP stereo speakers + English prompt display + working Back/Forward buttons)
+      //    instead of switching to the HFP "Call in Progress..." screen!
+      // 2. Clean 90Hz high-pass filter + 1.6x linear WebAudio gain keeps phone cabin mic crisp without AGC/SCO.
       return {
         ...devConstraint,
         channelCount: 1,
         echoCancellation: false,
         noiseSuppression: false,
-        autoGainControl: true
+        autoGainControl: false
       };
     }
 
@@ -1112,6 +1125,12 @@ export class GeminiLiveVoicePipeline {
       } catch (_) {}
       this.micHighpassNode = null;
     }
+    if (this.micGainNode) {
+      try {
+        this.micGainNode.disconnect();
+      } catch (_) {}
+      this.micGainNode = null;
+    }
     if (this.micStream) {
       this.micStream.getTracks().forEach((t) => t.stop());
       this.micStream = null;
@@ -1158,12 +1177,16 @@ export class GeminiLiveVoicePipeline {
 
     // Re-enumerate once permission is granted so full device labels (`Bluetooth headset`, `Speakerphone`, etc.) appear!
     const postEnum = await this.enumerateAudioDevices(`${reason}_post`);
-    if (this.preferredMicDeviceId === 'auto' && this.audioRoutingMode !== 'car_a2dp') {
+    if (this.preferredMicDeviceId === 'auto') {
       const currentLabel = stream.getAudioTracks()[0]?.label || '';
       const hasBt = postEnum.inputs.some((d) => isBluetoothAudioDeviceLabel(d.label));
       const desiredAutoId = this._pickAutoDeviceIdForMode(postEnum.inputs, this.audioRoutingMode);
       const alreadyMatched =
-        this.audioRoutingMode === 'bluetooth_hfp' && hasBt
+        this.audioRoutingMode === 'car_a2dp'
+          ? Boolean(currentLabel) &&
+            !/^default$/i.test(currentLabel.trim()) &&
+            !isBluetoothAudioDeviceLabel(currentLabel)
+          : this.audioRoutingMode === 'bluetooth_hfp' && hasBt
           ? isBluetoothAudioDeviceLabel(currentLabel)
           : /speakerphone/i.test(currentLabel);
 
@@ -1193,7 +1216,8 @@ export class GeminiLiveVoicePipeline {
         settings.echoCancellation ?? (this.audioRoutingMode !== 'car_a2dp'),
       noiseSuppression:
         settings.noiseSuppression ?? (this.audioRoutingMode !== 'car_a2dp'),
-      autoGainControl: settings.autoGainControl ?? true,
+      autoGainControl:
+        settings.autoGainControl ?? (this.audioRoutingMode !== 'car_a2dp'),
       sampleRate: settings.sampleRate || this.audioCtx?.sampleRate || 24000,
       muted: Boolean(track?.muted),
       readyState: track?.readyState || 'live'
@@ -1251,13 +1275,21 @@ export class GeminiLiveVoicePipeline {
 
     this.micSourceNode = this.audioCtx.createMediaStreamSource(this.micStream);
     if (this.audioRoutingMode === 'car_a2dp' && typeof this.audioCtx.createBiquadFilter === 'function') {
-      // Gentle 90Hz high-pass filter strips low-frequency tire/cabin rumble while keeping Android in MODE_NORMAL (A2DP)!
+      // Gentle 90Hz high-pass filter + 1.6x clean linear gain keeps cabin speech clear without WebRTC AGC/SCO!
       const hp = this.audioCtx.createBiquadFilter();
       hp.type = 'highpass';
       hp.frequency.value = 90;
       hp.Q.value = 0.707;
       this.micSourceNode.connect(hp);
-      hp.connect(this.workletNode);
+      if (typeof this.audioCtx.createGain === 'function') {
+        const mg = this.audioCtx.createGain();
+        mg.gain.value = 1.6;
+        hp.connect(mg);
+        mg.connect(this.workletNode);
+        this.micGainNode = mg;
+      } else {
+        hp.connect(this.workletNode);
+      }
       this.micHighpassNode = hp;
     } else {
       this.micSourceNode.connect(this.workletNode);
@@ -1274,6 +1306,7 @@ export class GeminiLiveVoicePipeline {
         isBluetooth: Boolean(this.activeMicInfo.isBluetooth),
         routingMode: this.audioRoutingMode,
         highpassHz: this.micHighpassNode ? 90 : null,
+        linearGain: this.micGainNode ? this.micGainNode.gain.value : null,
         preferredMicDeviceId:
           this.preferredMicDeviceId === 'auto'
             ? 'auto'
@@ -1294,9 +1327,87 @@ export class GeminiLiveVoicePipeline {
   }
 
   /**
+   * Immediately stops and releases the active microphone stream so Chrome hands audio capture
+   * back to Android (unblocking Gboard voice dictation and other apps when the session ends).
+   */
+  releaseMicrophone(reason = 'session_end') {
+    if (this.trackEndedRecoveryTimer) {
+      clearTimeout(this.trackEndedRecoveryTimer);
+      this.trackEndedRecoveryTimer = null;
+    }
+    if (this.screenOffProbeTimer) {
+      clearTimeout(this.screenOffProbeTimer);
+      this.screenOffProbeTimer = null;
+    }
+    if (this.micSourceNode) {
+      try {
+        this.micSourceNode.disconnect();
+      } catch (_) {}
+      this.micSourceNode = null;
+    }
+    if (this.micHighpassNode) {
+      try {
+        this.micHighpassNode.disconnect();
+      } catch (_) {}
+      this.micHighpassNode = null;
+    }
+    if (this.micGainNode) {
+      try {
+        this.micGainNode.disconnect();
+      } catch (_) {}
+      this.micGainNode = null;
+    }
+
+    const hadStream = Boolean(this.micStream);
+    const prevLabel = this.activeMicInfo?.label || 'Not initialized';
+    if (this.micStream) {
+      try {
+        this.micStream.getTracks().forEach((t) => {
+          t.onmute = null;
+          t.onunmute = null;
+          t.onended = null;
+          t.stop();
+        });
+      } catch (_) {}
+      this.micStream = null;
+    }
+    this.micReacquirePendingOnVisible = false;
+
+    if (
+      reason === 'session_end' &&
+      this.audioCtx &&
+      this.audioCtx.state === 'running' &&
+      typeof this.audioCtx.suspend === 'function'
+    ) {
+      this.audioCtx.suspend().catch(() => {});
+    }
+
+    this.activeMicInfo = {
+      label: 'Not initialized',
+      routingMode: this.audioRoutingMode,
+      isBluetooth: false,
+      echoCancellation: this.audioRoutingMode !== 'car_a2dp',
+      noiseSuppression: this.audioRoutingMode !== 'car_a2dp',
+      autoGainControl: this.audioRoutingMode !== 'car_a2dp',
+      muted: false,
+      readyState: 'ended'
+    };
+    this._syncAudioSummaryContext();
+    this.onAudioHardwareUpdate(this.activeMicInfo, this.enumeratedAudioInputs);
+
+    if (hadStream) {
+      debugLogger.log('info', 'mic_released', `Released microphone "${prevLabel}" (${reason})`, {
+        reason,
+        previousLabel: prevLabel,
+        routingMode: this.audioRoutingMode
+      });
+    }
+  }
+
+  /**
    * Called when the user turns the phone screen off / backgrounds the tab during an active session.
-   * Ensures the persistent MediaSession `<audio>` anchor and WebAudio context stay running so
-   * Android Chrome keeps the foreground media/mic service alive without freezing or muting audio.
+   * Ensures the persistent MediaSession `<audio>` anchor and WebAudio context stay running, and
+   * probes after 4s whether Android OS muted Chrome's mic while locked.
    */
   ensureBackgroundKeepAlive() {
     if (!this.isActive) return;
@@ -1318,6 +1429,37 @@ export class GeminiLiveVoicePipeline {
         ...(trackSnap ? { micTrack: trackSnap } : {})
       }
     );
+
+    if (this.screenOffProbeTimer) {
+      clearTimeout(this.screenOffProbeTimer);
+    }
+    const framesBefore = this.turnFramesCount;
+    const zerosBefore = this.turnZeroFramesCount;
+    this.screenOffProbeTimer = setTimeout(() => {
+      this.screenOffProbeTimer = null;
+      if (!this.isActive || !this._isDocumentHidden()) return;
+      const probeTrack = this._getMicTrackSnapshot();
+      const deltaFrames = Math.max(0, this.turnFramesCount - framesBefore);
+      const deltaZeros = Math.max(0, this.turnZeroFramesCount - zerosBefore);
+      const likelyOsMuted =
+        Boolean(probeTrack?.muted) ||
+        probeTrack?.readyState === 'ended' ||
+        (this.listeningForUser && (deltaFrames === 0 || (deltaFrames > 0 && deltaZeros >= deltaFrames)));
+      debugLogger.log(
+        likelyOsMuted ? 'warn' : 'info',
+        'screen_off_mic_probe',
+        likelyOsMuted
+          ? 'Screen-off mic probe detected silent/muted mic capture (Android OS privacy lock-screen mute)'
+          : 'Screen-off mic probe confirmed live audio frames while hidden',
+        {
+          listeningForUser: this.listeningForUser,
+          deltaFrames,
+          deltaZeros,
+          rawMaxRms: Number((this.turnRawMaxRms || 0).toFixed(4)),
+          ...(probeTrack ? { micTrack: probeTrack } : {})
+        }
+      );
+    }, 4000);
   }
 
   /**
@@ -1326,6 +1468,10 @@ export class GeminiLiveVoicePipeline {
    * and re-syncs the MediaSession anchor without resetting the current word.
    */
   async recoverAfterVisibilityRestore() {
+    if (this.screenOffProbeTimer) {
+      clearTimeout(this.screenOffProbeTimer);
+      this.screenOffProbeTimer = null;
+    }
     if (this.audioCtx && this.audioCtx.state === 'suspended' && typeof this.audioCtx.resume === 'function') {
       await this.audioCtx.resume().catch(() => {});
     }
@@ -1631,6 +1777,92 @@ export class GeminiLiveVoicePipeline {
       clearTimeout(this.replayPacerTimer);
       this.replayPacerTimer = null;
     }
+    if (this.phase1KickoffTimer) {
+      clearTimeout(this.phase1KickoffTimer);
+      this.phase1KickoffTimer = null;
+    }
+  }
+
+  _armPhase1KickoffWatchdog(expectedWs, modelId) {
+    if (this.phase1KickoffTimer) {
+      clearTimeout(this.phase1KickoffTimer);
+    }
+    const net = getNetworkSnapshot();
+    const rtt = typeof net?.rttMs === 'number' ? net.rttMs : 0;
+    const waitMs = rtt >= 150 ? Math.min(6800, 5200 + Math.round(rtt * 3)) : 5200;
+
+    this.phase1KickoffTimer = setTimeout(() => {
+      this.phase1KickoffTimer = null;
+      if (
+        !this.isActive ||
+        this.intentionalClose ||
+        this.wordTerminalActionLocked ||
+        this.pendingActionAfterPlayback
+      ) {
+        return;
+      }
+      if (this.ws !== expectedWs || !this.isPhase1InitialTurn) {
+        return;
+      }
+      if (
+        this.turnAudioChunks > 0 ||
+        this.currentTurnTutorTranscript.trim() ||
+        this.isTutorPlayingAudio()
+      ) {
+        return;
+      }
+
+      this.phase1KickoffRetries += 1;
+
+      const speakLocalFallback = (reasonTag) => {
+        const promptText = this.currentWord ? String(this.currentWord.english_prompt || '').trim() : '';
+        debugLogger.log(
+          'warn',
+          'phase1_kickoff_tts_fallback',
+          `Phase 1 kickoff still silent (${reasonTag}); speaking English prompt via browser TTS fallback`,
+          { failedModel: modelId, retry: this.phase1KickoffRetries, waitMs }
+        );
+        this.isPhase1InitialTurn = false;
+        this.tutorTurnActive = false;
+        if (promptText) {
+          this.onTranscript('tutor', promptText);
+          this.onTranscript('turn_end', '');
+        }
+        this._speakBrowserFallbackIfAvailable(promptText, () => {
+          if (this.isActive && !this.wordTerminalActionLocked) {
+            this._beginListeningTurn();
+          }
+        });
+      };
+
+      if (this.phase1KickoffRetries <= 1 && this.currentWord && this.lastLiveConfig) {
+        debugLogger.log(
+          'warn',
+          'phase1_kickoff_stalled_retry',
+          `Phase 1 kickoff produced no audio after ${waitMs}ms; rotating to fallback Live model socket`,
+          {
+            failedModel: modelId,
+            retry: this.phase1KickoffRetries,
+            waitMs,
+            net: getNetworkSnapshot()
+          }
+        );
+        this._emitState('connecting', 'Retrying prompt voice...');
+        this._closeRawSocketOnly();
+        this._openSocketWithFallbacks(
+          this.currentWord,
+          this.lastLiveConfig,
+          false,
+          this.phase1KickoffRetries
+        ).catch((err) => {
+          debugLogger.log('error', 'phase1_kickoff_retry_failed', err.message || String(err));
+          speakLocalFallback('socket_rotate_error');
+        });
+        return;
+      }
+
+      speakLocalFallback('retries_exhausted');
+    }, waitMs);
   }
 
   _armNoReplyTimer(waitMs, reasonTag, micStats) {
@@ -2377,6 +2609,7 @@ export class GeminiLiveVoicePipeline {
     this.turnAudibleChunks = 0;
     this.turnAudibleSec = 0;
     this.isPhase1InitialTurn = true;
+    this.phase1KickoffRetries = 0;
     this.silentTurnRetries = 0;
     this.lastTutorPromptRequestText = '';
     this.reconnectAttempts = 0;
@@ -3056,17 +3289,21 @@ export class GeminiLiveVoicePipeline {
             }
 
             // Case 4: Fresh word start (or Phase 1 retry reconnect) -> kick off Phase 1
-            if (!isReconnect) {
+            if (!isReconnect && this.phase1KickoffRetries === 0) {
               this.playChime('start');
             }
             this.isPhase1InitialTurn = true;
             this.tutorTurnActive = true;
             this.listeningForUser = false;
+            this.turnAudioChunks = 0;
+            this.turnAudibleSec = 0;
+            this.currentTurnTutorTranscript = '';
             this.turnCommitPerfMs = performance.now();
             this._emitState('speaking', 'Tutor reading English prompt...');
 
             const kickoffText = `請直接開口清楚說出下面這兩句話（第一句英文請用正常語速唸出來，第二句台灣華語請用對學習者說話的自然慢速唸出來，兩句都必須發出清楚完整的語音，絕對不要省略英文句子）：\n${word.english_prompt} 請試著把這句話翻成中文。`;
             this._sendPromptTurn(ws, modelId, kickoffText, 'phase1_kickoff');
+            this._armPhase1KickoffWatchdog(ws, modelId);
             resolve();
             return;
           }
@@ -4112,26 +4349,7 @@ export class GeminiLiveVoicePipeline {
   async destroyAll() {
     this.closeCurrentWordSocket();
     this.stopMediaSessionAnchor();
-    if (this.trackEndedRecoveryTimer) {
-      clearTimeout(this.trackEndedRecoveryTimer);
-      this.trackEndedRecoveryTimer = null;
-    }
-    if (this.micSourceNode) {
-      try {
-        this.micSourceNode.disconnect();
-      } catch (_) {}
-      this.micSourceNode = null;
-    }
-    if (this.micHighpassNode) {
-      try {
-        this.micHighpassNode.disconnect();
-      } catch (_) {}
-      this.micHighpassNode = null;
-    }
-    if (this.micStream) {
-      this.micStream.getTracks().forEach((t) => t.stop());
-      this.micStream = null;
-    }
+    this.releaseMicrophone('destroy_all');
     this.workletNode = null;
     this.workletLoaded = false;
     if (this.audioCtx) {

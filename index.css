@@ -940,6 +940,80 @@ body {
   font-size: 0.76rem;
 }
 
+/* OLED Blackout Mode (pure #000000 pixels keep Chrome foreground + mic live with zero glare) */
+.stage-subbar-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.blackout-pill-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: #050608;
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 0.74rem;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 0.18s ease, color 0.18s ease, opacity 0.18s ease;
+}
+
+.blackout-pill-btn:hover:not(:disabled) {
+  border-color: var(--accent-sky);
+  color: var(--text-primary);
+}
+
+.blackout-pill-btn:disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
+}
+
+.oled-blackout-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  background: #000000;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: pointer;
+}
+
+.oled-blackout-hint {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  text-align: center;
+  color: rgba(255, 255, 255, 0.24);
+  font-size: 0.85rem;
+  font-weight: 500;
+  transition: opacity 0.6s ease;
+  pointer-events: none;
+}
+
+.oled-blackout-hint.is-faded {
+  opacity: 0;
+}
+
+.oled-blackout-status {
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  color: rgba(255, 255, 255, 0.18);
+}
+
 @media (max-width: 520px) {
   .top-header {
     flex-wrap: wrap;

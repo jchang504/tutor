@@ -11,8 +11,9 @@
  *   Markdown diagnostic bundle (`<18KB`) for 1-tap sharing with Gemini.
  */
 
-export const APP_VERSION = 'v31';
+export const APP_VERSION = 'v32';
 const LOG_STORAGE_KEY = 'tw_tutor_debug_logs_v1';
+const LOG_VERSION_KEY = 'tw_tutor_debug_logs_version_v1';
 const MAX_LOG_ENTRIES = 400;
 const MAX_STREAM_TEXT_LEN = 1600;
 const MAX_THOUGHT_TEXT_LEN = 420;
@@ -126,6 +127,16 @@ class DebugLogger {
 
   _loadFromStorage() {
     try {
+      const savedVer = localStorage.getItem(LOG_VERSION_KEY);
+      if (savedVer !== APP_VERSION) {
+        this.entries = [];
+        this.seq = 0;
+        this.issueCount = 0;
+        this.hasUnreadIssue = false;
+        localStorage.setItem(LOG_VERSION_KEY, APP_VERSION);
+        localStorage.removeItem(LOG_STORAGE_KEY);
+        return;
+      }
       const raw = localStorage.getItem(LOG_STORAGE_KEY);
       if (!raw) return;
       const parsed = JSON.parse(raw);
@@ -463,7 +474,9 @@ class DebugLogger {
       e.event === 'network_degraded' ||
       e.event === 'screen_off_keepalive' ||
       e.event === 'mic_reacquire_deferred_hidden' ||
+      e.event === 'mic_released' ||
       e.event === 'feedback_submitted' ||
+      e.event.startsWith('phase1_kickoff_') ||
       e.event.startsWith('media_session_') ||
       e.event.startsWith('media_anchor_')
     );

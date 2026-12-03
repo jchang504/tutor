@@ -14,12 +14,12 @@
  */
 
 import { computeDeterministicScore, computeFsrsV5, scoreLabel } from './fsrs.js';
-import { APP_VERSION, debugLogger } from './debug-logger.js?v=31';
+import { APP_VERSION, debugLogger } from './debug-logger.js?v=32';
 import {
   ENABLE_USER_ASK_BACK_FLOW,
   GeminiLiveVoicePipeline
-} from './live-audio.js?v=31';
-import { numberedPinyinToToneMarks } from './pinyin-utils.js?v=31';
+} from './live-audio.js?v=32';
+import { numberedPinyinToToneMarks } from './pinyin-utils.js?v=32';
 import { SAMPLE_TAIWAN_BATCH } from './sample-vocab.js';
 
 function escapeRegExp(str = '') {
@@ -529,6 +529,7 @@ const STORAGE_KEYS = {
   AUDIO_ROUTING_MODE: 'tw_tutor_audio_routing_mode',
   AUDIO_ROUTING_V30_MIGRATED: 'tw_tutor_audio_routing_v30_migrated',
   SCREEN_BEHAVIOR: 'tw_tutor_screen_behavior',
+  SCREEN_BEHAVIOR_V32_MIGRATED: 'tw_tutor_screen_behavior_v32_migrated',
   MIC_DEVICE_ID: 'tw_tutor_mic_device_id',
   WORD_SENTENCE_CACHE: 'tw_tutor_word_sentences_v1',
   FEEDBACK_HISTORY: 'tw_tutor_feedback_history_v1'
@@ -551,6 +552,9 @@ export class MandarinTutorApp {
     this.mediaKeydownBound = false;
     this.feedbackSpeechRec = null;
     this.isDictatingFeedback = false;
+    this.isBlackoutActive = false;
+    this.blackoutHintTimer = null;
+    this.lastBlackoutTapMs = 0;
 
     window.addEventListener('beforeunload', () => {
       this.isPageUnloading = true;
@@ -603,6 +607,14 @@ export class MandarinTutorApp {
         localStorage.setItem(STORAGE_KEYS.AUDIO_ROUTING_MODE, savedRouting);
       }
     }
+
+    // One-time v32 migration: Android 14–16 mutes Chrome's mic when the phone locks, so default back to
+    // `'keep_awake'` paired with 1-tap pure-black OLED Blackout Mode (near-zero OLED screen power + live mic!).
+    if (localStorage.getItem(STORAGE_KEYS.SCREEN_BEHAVIOR_V32_MIGRATED) !== '1') {
+      localStorage.setItem(STORAGE_KEYS.SCREEN_BEHAVIOR, 'keep_awake');
+      localStorage.setItem(STORAGE_KEYS.SCREEN_BEHAVIOR_V32_MIGRATED, '1');
+    }
+
     const savedMicId = localStorage.getItem(STORAGE_KEYS.MIC_DEVICE_ID) || 'auto';
     this.pipeline.setAudioConfig({
       routingMode: savedRouting,
@@ -729,10 +741,31 @@ export class MandarinTutorApp {
       btnRefreshFeedback: document.getElementById('btn-refresh-feedback'),
       feedbackHistoryList: document.getElementById('feedback-history-list'),
 
+      btnBlackoutScreen: document.getElementById('btn-blackout-screen'),
+      oledBlackoutOverlay: document.getElementById('oled-blackout-overlay'),
+      oledBlackoutHint: document.getElementById('oled-blackout-hint'),
+      oledBlackoutStatus: document.getElementById('oled-blackout-status'),
+
       toastContainer: document.getElementById('toast-container')
     };
 
     this.rawAnkiFileText = '';
+
+    if (this.els.btnBlackoutScreen) {
+      this.els.btnBlackoutScreen.addEventListener('click', () => this.enterBlackoutMode());
+    }
+    if (this.els.oledBlackoutOverlay) {
+      this.els.oledBlackoutOverlay.addEventListener('click', () => {
+        const now = Date.now();
+        if (now - this.lastBlackoutTapMs <= 420) {
+          this.lastBlackoutTapMs = 0;
+          this.exitBlackoutMode();
+        } else {
+          this.lastBlackoutTapMs = now;
+          this._flashBlackoutHint(2200);
+        }
+      });
+    }
 
     if (this.els.btnOpenFeedback) {
       this.els.btnOpenFeedback.addEventListener('click', () => this.openFeedbackDrawer());
@@ -984,9 +1017,9 @@ export class MandarinTutorApp {
   }
 
   getScreenBehavior() {
-    return localStorage.getItem(STORAGE_KEYS.SCREEN_BEHAVIOR) === 'keep_awake'
-      ? 'keep_awake'
-      : 'allow_screen_off';
+    return localStorage.getItem(STORAGE_KEYS.SCREEN_BEHAVIOR) === 'allow_screen_off'
+      ? 'allow_screen_off'
+      : 'keep_awake';
   }
 
   getStudyMode() {
@@ -1111,9 +1144,9 @@ export class MandarinTutorApp {
         ? rawRoutingVal
         : 'car_a2dp';
     const screenBehavior =
-      this.els.inputScreenBehavior && this.els.inputScreenBehavior.value === 'keep_awake'
-        ? 'keep_awake'
-        : 'allow_screen_off';
+      this.els.inputScreenBehavior && this.els.inputScreenBehavior.value === 'allow_screen_off'
+        ? 'allow_screen_off'
+        : 'keep_awake';
     const micDeviceId = this.els.inputMicDevice ? this.els.inputMicDevice.value : 'auto';
 
     const routingOrMicChanged =
@@ -1132,6 +1165,7 @@ export class MandarinTutorApp {
     localStorage.setItem(STORAGE_KEYS.AUDIO_ROUTING_MODE, audioRoutingMode);
     localStorage.setItem(STORAGE_KEYS.AUDIO_ROUTING_V30_MIGRATED, '1');
     localStorage.setItem(STORAGE_KEYS.SCREEN_BEHAVIOR, screenBehavior);
+    localStorage.setItem(STORAGE_KEYS.SCREEN_BEHAVIOR_V32_MIGRATED, '1');
     localStorage.setItem(STORAGE_KEYS.MIC_DEVICE_ID, micDeviceId);
     this.syncStudyModeUi();
 
@@ -1226,11 +1260,20 @@ export class MandarinTutorApp {
       }
       const data = await response.json();
       if (!data.ok) {
-        debugLogger.log('error', 'backend_rpc_error', `RPC ${action} failed: ${data.error || 'unknown'}`, {
-          action,
-          durationMs
-        });
-        throw new Error(data.error || 'Apps Script backend error.');
+        const errMsg = data.error || 'Apps Script backend error.';
+        const isExpectedUnknownAction = Boolean(
+          options.silentUnknownAction && /unknown action/i.test(String(errMsg))
+        );
+        if (!isExpectedUnknownAction) {
+          debugLogger.log('error', 'backend_rpc_error', `RPC ${action} failed: ${errMsg}`, {
+            action,
+            durationMs
+          });
+        }
+        const rpcErr = new Error(errMsg);
+        rpcErr.isAppsScriptError = true;
+        rpcErr.isSilentUnknownAction = isExpectedUnknownAction;
+        throw rpcErr;
       }
       if (!options.silentOkLog) {
         debugLogger.log('info', 'backend_rpc_ok', `RPC ${action} succeeded in ${durationMs}ms`, {
@@ -1240,7 +1283,11 @@ export class MandarinTutorApp {
       }
       return data;
     } catch (err) {
-      if (!String(err.message || '').startsWith('Apps Script')) {
+      if (
+        !err.isAppsScriptError &&
+        !err.isSilentUnknownAction &&
+        !String(err.message || '').startsWith('Apps Script')
+      ) {
         const unloading = Boolean(
           this.isPageUnloading || (typeof window !== 'undefined' && window.__swReloading)
         );
@@ -1337,11 +1384,18 @@ export class MandarinTutorApp {
       this.els.btnHint.disabled = false;
       this.els.btnSkipWord.disabled = false;
       this.els.btnEndSession.disabled = false;
+      if (this.els.btnBlackoutScreen) {
+        this.els.btnBlackoutScreen.disabled = false;
+      }
 
       await this.launchCurrentWord();
     } catch (err) {
       this.pipeline.stopMediaSessionAnchor();
+      this.pipeline.releaseMicrophone('session_start_error');
       this.els.btnStartDriving.disabled = false;
+      if (this.els.btnBlackoutScreen) {
+        this.els.btnBlackoutScreen.disabled = true;
+      }
       this.handlePipelineState('idle', 'Tap Start to begin');
       this.showToast(err.message || String(err), 'error');
     }
@@ -2174,8 +2228,10 @@ ${prevBlock}
   stopDrivingSession() {
     this.sessionActive = false;
     this.sessionPaused = false;
+    this.exitBlackoutMode(true);
     this.pipeline.closeCurrentWordSocket();
     this.pipeline.stopMediaSessionAnchor();
+    this.pipeline.releaseMicrophone('session_end');
     this._setMediaSessionPlaybackState('none');
     this.releaseWakeLock();
 
@@ -2189,6 +2245,9 @@ ${prevBlock}
     this.els.btnHint.disabled = true;
     this.els.btnSkipWord.disabled = true;
     this.els.btnEndSession.disabled = true;
+    if (this.els.btnBlackoutScreen) {
+      this.els.btnBlackoutScreen.disabled = true;
+    }
 
     this.handlePipelineState('idle', 'Session Ended — Tap Start when ready');
   }
@@ -2198,6 +2257,9 @@ ${prevBlock}
     this.els.stageStatusPill.dataset.state = state;
     this.els.voiceOrb.dataset.state = state;
     this.els.voiceOrbLabel.textContent = statusText;
+    if (this.els.oledBlackoutStatus) {
+      this.els.oledBlackoutStatus.textContent = statusText;
+    }
 
     if (this.els.btnDoneSpeaking) {
       if (state === 'listening') {
@@ -2340,12 +2402,12 @@ ${prevBlock}
   }
 
   /**
-   * Screen Wake Lock API (active only when Screen Behavior is set to `keep_awake`).
-   * When set to `allow_screen_off` (default), the phone screen can dim/turn off to save battery
-   * while the MediaSession audio anchor keeps the driving session running in the background.
+   * Screen Wake Lock API (active by default in `keep_awake` or when OLED Blackout Mode is active).
+   * Keeping Chrome awake prevents Android 14–16 from privacy-muting the microphone on lock screen,
+   * while OLED Blackout Mode turns all pixels pure `#000000` for near-zero screen battery draw & glare.
    */
-  async requestWakeLock() {
-    if (this.getScreenBehavior() !== 'keep_awake') {
+  async requestWakeLock(force = false) {
+    if (!force && !this.isBlackoutActive && this.getScreenBehavior() !== 'keep_awake') {
       await this.releaseWakeLock();
       return;
     }
@@ -2362,6 +2424,53 @@ ${prevBlock}
         await this.wakeLockSentinel.release();
       } catch (_) {}
       this.wakeLockSentinel = null;
+    }
+  }
+
+  _flashBlackoutHint(durationMs = 2800) {
+    if (!this.els?.oledBlackoutHint) return;
+    if (this.blackoutHintTimer) {
+      clearTimeout(this.blackoutHintTimer);
+      this.blackoutHintTimer = null;
+    }
+    this.els.oledBlackoutHint.classList.remove('is-faded');
+    this.blackoutHintTimer = setTimeout(() => {
+      this.blackoutHintTimer = null;
+      if (this.els?.oledBlackoutHint && this.isBlackoutActive) {
+        this.els.oledBlackoutHint.classList.add('is-faded');
+      }
+    }, durationMs);
+  }
+
+  enterBlackoutMode() {
+    if (!this.els?.oledBlackoutOverlay) return;
+    this.isBlackoutActive = true;
+    this.lastBlackoutTapMs = 0;
+    this.els.oledBlackoutOverlay.classList.remove('hidden');
+    this.requestWakeLock(true).catch(() => {});
+    this._flashBlackoutHint(3000);
+    debugLogger.log('info', 'oled_blackout_entered', 'Entered pure-black OLED Blackout Mode (mic stays live)');
+  }
+
+  exitBlackoutMode(silent = false) {
+    const wasActive = this.isBlackoutActive;
+    this.isBlackoutActive = false;
+    this.lastBlackoutTapMs = 0;
+    if (this.blackoutHintTimer) {
+      clearTimeout(this.blackoutHintTimer);
+      this.blackoutHintTimer = null;
+    }
+    if (this.els?.oledBlackoutOverlay) {
+      this.els.oledBlackoutOverlay.classList.add('hidden');
+    }
+    if (this.els?.oledBlackoutHint) {
+      this.els.oledBlackoutHint.classList.remove('is-faded');
+    }
+    if (wasActive && (!this.sessionActive || this.getScreenBehavior() !== 'keep_awake')) {
+      this.releaseWakeLock().catch(() => {});
+    }
+    if (wasActive && !silent) {
+      debugLogger.log('info', 'oled_blackout_exited', 'Exited OLED Blackout Mode');
     }
   }
 
@@ -3052,6 +3161,9 @@ ${prevBlock}
       this.showToast('Voice dictation not supported in this browser.', 'error');
       return;
     }
+    if (!this.sessionActive && this.pipeline && this.pipeline.micStream) {
+      this.pipeline.releaseMicrophone('feedback_dictation');
+    }
     try {
       const rec = new SpeechRec();
       rec.lang = 'en-US';
@@ -3138,7 +3250,11 @@ ${prevBlock}
       return;
     }
     try {
-      const res = await this.callBackend('list_feedback', { limit: 12 });
+      const res = await this.callBackend(
+        'list_feedback',
+        { limit: 12 },
+        { silentUnknownAction: true, silentOkLog: !notify }
+      );
       const remoteItems = Array.isArray(res.items) ? res.items : [];
       const seenIds = new Set(remoteItems.map((i) => i.id));
       const merged = [...remoteItems, ...localItems.filter((i) => i.id && !seenIds.has(i.id))].slice(0, 20);
@@ -3190,19 +3306,23 @@ ${prevBlock}
     try {
       let storageTarget = 'Feedback';
       try {
-        await this.callBackend('submit_feedback', {
-          id,
-          created_at: createdAt,
-          app_version: APP_VERSION,
-          feedback: feedbackText,
-          context: contextObj,
-          logs: logsText
-        });
+        await this.callBackend(
+          'submit_feedback',
+          {
+            id,
+            created_at: createdAt,
+            app_version: APP_VERSION,
+            feedback: feedbackText,
+            context: contextObj,
+            logs: logsText
+          },
+          { silentUnknownAction: true }
+        );
       } catch (errPrimary) {
         const msg = String(errPrimary && errPrimary.message ? errPrimary.message : errPrimary);
         // Zero-redeploy fallback: if the deployed Apps Script doesn't have `submit_feedback` yet,
         // store the feedback payload via the existing `update_settings` RPC under `FEEDBACK_<id>`
-        // (Antigravity's scheduled check reads BOTH `Feedback` tab and `Settings` `FEEDBACK_*` keys!).
+        // (Antigravity reads BOTH `Feedback` tab and `Settings` `FEEDBACK_*` keys!).
         if (/unknown action/i.test(msg)) {
           storageTarget = 'Settings (auto-fallback)';
           const fallbackPayload = JSON.stringify({
@@ -3239,7 +3359,7 @@ ${prevBlock}
 
       if (this.els.textareaFeedback) this.els.textareaFeedback.value = '';
       if (this.els.feedbackSendStatus) {
-        this.els.feedbackSendStatus.textContent = 'Queued! Antigravity checks every 15 min.';
+        this.els.feedbackSendStatus.textContent = 'Queued in your Google Sheet for Antigravity!';
       }
       debugLogger.log('info', 'feedback_submitted', `Queued feedback for Antigravity (${storageTarget})`, {
         id,
