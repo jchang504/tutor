@@ -1,7 +1,7 @@
 /**
  * Gemini Live WebSocket + WebAudio PCM 16kHz/24kHz Streaming Engine (`live-audio.js`)
  *
- * Key architectural guarantees (v29):
+ * Key architectural guarantees (v30):
  * 1. Fresh WebSocket connection per vocabulary word (zero multi-word context drift).
  * 2. ZERO `tools` / `functionDeclarations` on the Live Audio WebSocket:
  *    Uses deterministic spoken sign-off phrases (`「好，我們看下一題！」`, `「好，我們跳過這題！」`,
@@ -13,14 +13,15 @@
  *    - Patient mid-sentence hesitation endpointing (~2.5–2.6s when halfway through a thought,
  *      paired with server `END_SENSITIVITY_LOW` + `silenceDurationMs: 2000`) so learners aren't cut off.
  *    - RTT-aware turn recovery timers, REST WAV transcription fallback when Live ASR stalls,
- *      auto-reacquire if Bluetooth mic drops silent, and fast-fail on transport-offline timeouts.
+ *      auto-reacquire if mic drops silent, and fast-fail on transport-offline timeouts.
  * 4. Context-preserving Repeat (`repeatLastTutorPrompt`): repeats ONLY the tutor's last spoken prompt
  *    or follow-up question on a guaranteed clean socket (with automatic retry & TTS fallback).
- * 5. Clean Bluetooth Call / MediaSession Anchor for car steering-wheel Previous & Next buttons.
+ * 5. Car Bluetooth Media (`car_a2dp`) default + persistent MediaSession Anchor for car display/steering
+ *    Back (repeat last prompt) & Forward (skip word) controls and screen-off background operation.
  */
 
-import { debugLogger, getNetworkSnapshot } from './debug-logger.js?v=29';
-import { numberedPinyinToToneMarks } from './pinyin-utils.js?v=29';
+import { debugLogger, getNetworkSnapshot } from './debug-logger.js?v=30';
+import { numberedPinyinToToneMarks } from './pinyin-utils.js?v=30';
 
 const LIVE_WS_ENDPOINT =
   'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent';
@@ -542,23 +543,28 @@ export class GeminiLiveVoicePipeline {
     this.audioCtx = null;
     this.micStream = null;
     this.micSourceNode = null;
+    this.micHighpassNode = null;
     this.workletNode = null;
     this.workletLoaded = false;
     this.deviceChangeBound = false;
     this._micAcquirePromise = null;
     this.trackEndedRecoveryTimer = null;
+    this.micReacquirePendingOnVisible = false;
     this.mediaAnchorAudio = null;
     this.mediaAnchorBlobUrl = null;
+    this.mediaAnchorIntentionallyPaused = false;
+    this._lastAnchorPosSyncPerfMs = 0;
 
-    // Default Audio Routing: Bluetooth Call / Earbuds (`bluetooth_hfp`) with automatic Speakerphone fallback
-    this.audioRoutingMode = 'bluetooth_hfp'; // 'bluetooth_hfp' | 'voice_comm'
+    // Default Audio Routing: Car Bluetooth Media / Auto (`car_a2dp`, Android MODE_NORMAL / A2DP stereo
+    // to car speakers + phone mic with 90Hz high-pass filter, zero HFP/SCO A2DP suspension!)
+    this.audioRoutingMode = 'car_a2dp'; // 'car_a2dp' | 'bluetooth_hfp' | 'voice_comm'
     this.preferredMicDeviceId = 'auto';
     this.enumeratedAudioInputs = [];
     this.activeMicInfo = {
       label: 'Not initialized',
-      routingMode: 'bluetooth_hfp',
-      echoCancellation: true,
-      noiseSuppression: true
+      routingMode: 'car_a2dp',
+      echoCancellation: false,
+      noiseSuppression: false
     };
 
     this.ws = null;
@@ -702,9 +708,11 @@ export class GeminiLiveVoicePipeline {
   setAudioConfig({ routingMode, preferredDeviceId } = {}) {
     if (routingMode === 'voice_comm') {
       this.audioRoutingMode = 'voice_comm';
-    } else if (routingMode) {
-      // Auto-migrate deprecated `'media_auto'` (and default) to `'bluetooth_hfp'`
+    } else if (routingMode === 'bluetooth_hfp') {
       this.audioRoutingMode = 'bluetooth_hfp';
+    } else if (routingMode) {
+      // `'car_a2dp'` (and legacy `'media_auto'`) keeps Android in MODE_NORMAL (A2DP stereo BT Audio)
+      this.audioRoutingMode = 'car_a2dp';
     }
     if (typeof preferredDeviceId === 'string' && preferredDeviceId.trim()) {
       this.preferredMicDeviceId = preferredDeviceId.trim();
@@ -715,7 +723,12 @@ export class GeminiLiveVoicePipeline {
 
   _routingModeShortLabel(mode = this.audioRoutingMode) {
     if (mode === 'voice_comm') return 'Phone Speakerphone';
-    return 'Bluetooth Call / Auto';
+    if (mode === 'bluetooth_hfp') return 'Bluetooth Call (HFP)';
+    return 'Car BT Media (A2DP)';
+  }
+
+  _isDocumentHidden() {
+    return typeof document !== 'undefined' && document.visibilityState === 'hidden';
   }
 
   _syncAudioSummaryContext() {
@@ -784,10 +797,16 @@ export class GeminiLiveVoicePipeline {
   }
 
   _pickAutoDeviceIdForMode(inputs = [], mode = this.audioRoutingMode) {
+    // In `car_a2dp` mode, NEVER pass an explicit `deviceId` (like `"Speakerphone"` or `"Bluetooth headset"`):
+    // On Android Chrome (`AudioManagerAndroid.setDevice`), requesting `"Speakerphone"` explicitly enables
+    // phone speakerphone routing, and requesting `"Bluetooth headset"` opens HFP/SCO which suspends A2DP!
+    // Leaving `deviceId` unset with `echoCancellation: false` keeps Android in `MODE_NORMAL` (`STREAM_MUSIC`)
+    // so tutor audio plays over Car Bluetooth A2DP stereo speakers while capturing from the phone's built-in mic!
+    if (mode === 'car_a2dp') {
+      return null;
+    }
     if (!Array.isArray(inputs) || inputs.length === 0) return null;
     if (mode === 'bluetooth_hfp') {
-      // Automatically prefer any connected Bluetooth device (car HFP or Bluetooth earbuds),
-      // and fall back cleanly to Phone Speakerphone (avoiding "Headset earpiece") when offline/indoors!
       const bt = inputs.find((d) => isBluetoothAudioDeviceLabel(d.label));
       if (bt) return bt.deviceId;
       const spk = inputs.find((d) => /speakerphone/i.test(d.label));
@@ -800,6 +819,21 @@ export class GeminiLiveVoicePipeline {
   _buildAudioConstraints(targetDeviceId = null) {
     const devConstraint =
       targetDeviceId && targetDeviceId !== 'auto' ? { deviceId: { exact: targetDeviceId } } : {};
+
+    if (this.audioRoutingMode === 'car_a2dp') {
+      // Keep Android Chrome in `AudioManager.MODE_NORMAL` (`STREAM_MUSIC`) so:
+      // 1. Tutor audio plays through Car Bluetooth Media (`BT Audio` / A2DP) stereo speakers instead of phone speaker!
+      // 2. Car display stays actively PLAYING (not suspended at 0:00) so Back/Forward/Play buttons work!
+      // 3. Phone's built-in mic captures cleanly with zero HFP/SCO delay (safe from echo because our pipeline
+      //    is strictly half-duplex and gates mic during playback + 350ms cabin reverb decay!).
+      return {
+        ...devConstraint,
+        channelCount: 1,
+        echoCancellation: false,
+        noiseSuppression: false,
+        autoGainControl: true
+      };
+    }
 
     return {
       ...devConstraint,
@@ -1010,18 +1044,35 @@ export class GeminiLiveVoicePipeline {
           hasBtDeviceNow &&
           activeTrack &&
           !isBluetoothAudioDeviceLabel(activeTrack.label || '');
+        const isHidden = this._isDocumentHidden();
 
         debugLogger.log('info', 'audio_device_changed', 'Audio hardware topology changed (Bluetooth / Speaker)', {
           trackEnded,
           hasBtDeviceNow,
           shouldSwitchToNewBt,
+          isHidden,
+          routingMode: this.audioRoutingMode,
           activeTrackLabel: activeTrack ? activeTrack.label : null,
           inputsCount: inputs.length
         });
 
+        // Never tear down a live microphone while screen is off/hidden (Android Chrome rejects new getUserMedia when hidden!)
+        if (isHidden && !trackEnded) {
+          return;
+        }
+
         if (this.isActive && (trackEnded || shouldSwitchToNewBt)) {
           this._acquireAndBindMicrophone('hotplug_recovery').catch((err) => {
-            debugLogger.log('error', 'mic_hotplug_recovery_failed', err.message || String(err));
+            if (this._isDocumentHidden()) {
+              this.micReacquirePendingOnVisible = true;
+              debugLogger.log(
+                'warn',
+                'mic_reacquire_deferred_hidden',
+                `Mic hotplug recovery deferred until screen wakes (${err.message || err})`
+              );
+            } else {
+              debugLogger.log('error', 'mic_hotplug_recovery_failed', err.message || String(err));
+            }
           });
         }
       });
@@ -1039,11 +1090,27 @@ export class GeminiLiveVoicePipeline {
   }
 
   async _acquireAndBindMicrophoneImpl(reason = 'init') {
+    const existingTrack = this.micStream ? this.micStream.getAudioTracks()[0] : null;
+    if (this._isDocumentHidden() && existingTrack && existingTrack.readyState === 'live') {
+      debugLogger.log(
+        'info',
+        'mic_reacquire_deferred_hidden',
+        `Keeping live mic "${existingTrack.label || 'Default'}" active while screen is off (skipped ${reason})`
+      );
+      return;
+    }
+
     if (this.micSourceNode) {
       try {
         this.micSourceNode.disconnect();
       } catch (_) {}
       this.micSourceNode = null;
+    }
+    if (this.micHighpassNode) {
+      try {
+        this.micHighpassNode.disconnect();
+      } catch (_) {}
+      this.micHighpassNode = null;
     }
     if (this.micStream) {
       this.micStream.getTracks().forEach((t) => t.stop());
@@ -1064,12 +1131,15 @@ export class GeminiLiveVoicePipeline {
         ? this.preferredMicDeviceId
         : this._pickAutoDeviceIdForMode(preInputs, this.audioRoutingMode);
 
+    // Bluetooth HFP SCO negotiation with car head units routinely takes 3–5s on cold start
+    const micTimeoutMs = this.audioRoutingMode === 'bluetooth_hfp' ? 5500 : 3200;
+
     let stream = null;
     try {
       stream = chosenDeviceId
         ? await this._getUserMediaWithTimeout(
             { audio: this._buildAudioConstraints(chosenDeviceId) },
-            2800
+            micTimeoutMs
           )
         : await navigator.mediaDevices.getUserMedia({
             audio: this._buildAudioConstraints(null)
@@ -1088,7 +1158,7 @@ export class GeminiLiveVoicePipeline {
 
     // Re-enumerate once permission is granted so full device labels (`Bluetooth headset`, `Speakerphone`, etc.) appear!
     const postEnum = await this.enumerateAudioDevices(`${reason}_post`);
-    if (this.preferredMicDeviceId === 'auto') {
+    if (this.preferredMicDeviceId === 'auto' && this.audioRoutingMode !== 'car_a2dp') {
       const currentLabel = stream.getAudioTracks()[0]?.label || '';
       const hasBt = postEnum.inputs.some((d) => isBluetoothAudioDeviceLabel(d.label));
       const desiredAutoId = this._pickAutoDeviceIdForMode(postEnum.inputs, this.audioRoutingMode);
@@ -1101,7 +1171,7 @@ export class GeminiLiveVoicePipeline {
         try {
           const upgradedStream = await this._getUserMediaWithTimeout(
             { audio: this._buildAudioConstraints(desiredAutoId) },
-            2800
+            micTimeoutMs
           );
           stream.getTracks().forEach((t) => t.stop());
           stream = upgradedStream;
@@ -1110,6 +1180,7 @@ export class GeminiLiveVoicePipeline {
     }
 
     this.micStream = stream;
+    this.micReacquirePendingOnVisible = false;
     const track = stream.getAudioTracks()[0];
     const settings = track && typeof track.getSettings === 'function' ? track.getSettings() : {};
     const trackLabel = track?.label || 'Default Microphone';
@@ -1118,8 +1189,10 @@ export class GeminiLiveVoicePipeline {
       label: trackLabel,
       routingMode: this.audioRoutingMode,
       isBluetooth: isBluetoothAudioDeviceLabel(trackLabel),
-      echoCancellation: settings.echoCancellation ?? true,
-      noiseSuppression: settings.noiseSuppression ?? true,
+      echoCancellation:
+        settings.echoCancellation ?? (this.audioRoutingMode !== 'car_a2dp'),
+      noiseSuppression:
+        settings.noiseSuppression ?? (this.audioRoutingMode !== 'car_a2dp'),
       autoGainControl: settings.autoGainControl ?? true,
       sampleRate: settings.sampleRate || this.audioCtx?.sampleRate || 24000,
       muted: Boolean(track?.muted),
@@ -1131,32 +1204,44 @@ export class GeminiLiveVoicePipeline {
         debugLogger.log('warn', 'mic_track_event', `Mic track muted by OS (${trackLabel})`, {
           event: 'mute',
           label: trackLabel,
-          routingMode: this.audioRoutingMode
+          routingMode: this.audioRoutingMode,
+          hidden: this._isDocumentHidden()
         });
       };
       track.onunmute = () => {
         debugLogger.log('info', 'mic_track_event', `Mic track unmuted (${trackLabel})`, {
           event: 'unmute',
           label: trackLabel,
-          routingMode: this.audioRoutingMode
+          routingMode: this.audioRoutingMode,
+          hidden: this._isDocumentHidden()
         });
       };
       track.onended = () => {
         debugLogger.log('warn', 'mic_track_event', `Mic track ended (${trackLabel})`, {
           event: 'ended',
           label: trackLabel,
-          routingMode: this.audioRoutingMode
+          routingMode: this.audioRoutingMode,
+          hidden: this._isDocumentHidden()
         });
         if (this.isActive && !this.intentionalClose) {
           if (this.trackEndedRecoveryTimer) {
             clearTimeout(this.trackEndedRecoveryTimer);
           }
-          // Wait 350ms so Android finishes detaching a powered-off Bluetooth HFP headset before re-enumerating!
+          // Wait 350ms so Android finishes detaching a powered-off Bluetooth headset before re-enumerating!
           this.trackEndedRecoveryTimer = setTimeout(() => {
             this.trackEndedRecoveryTimer = null;
             if (this.isActive && !this.intentionalClose) {
               this._acquireAndBindMicrophone('track_ended_recovery').catch((err) => {
-                debugLogger.log('error', 'mic_track_ended_recovery_failed', err.message || String(err));
+                if (this._isDocumentHidden()) {
+                  this.micReacquirePendingOnVisible = true;
+                  debugLogger.log(
+                    'warn',
+                    'mic_reacquire_deferred_hidden',
+                    `Mic track ended while screen off; will restore automatically when screen wakes (${err.message || err})`
+                  );
+                } else {
+                  debugLogger.log('error', 'mic_track_ended_recovery_failed', err.message || String(err));
+                }
               });
             }
           }, 350);
@@ -1165,7 +1250,18 @@ export class GeminiLiveVoicePipeline {
     }
 
     this.micSourceNode = this.audioCtx.createMediaStreamSource(this.micStream);
-    this.micSourceNode.connect(this.workletNode);
+    if (this.audioRoutingMode === 'car_a2dp' && typeof this.audioCtx.createBiquadFilter === 'function') {
+      // Gentle 90Hz high-pass filter strips low-frequency tire/cabin rumble while keeping Android in MODE_NORMAL (A2DP)!
+      const hp = this.audioCtx.createBiquadFilter();
+      hp.type = 'highpass';
+      hp.frequency.value = 90;
+      hp.Q.value = 0.707;
+      this.micSourceNode.connect(hp);
+      hp.connect(this.workletNode);
+      this.micHighpassNode = hp;
+    } else {
+      this.micSourceNode.connect(this.workletNode);
+    }
 
     this._syncAudioSummaryContext();
     debugLogger.log(
@@ -1177,6 +1273,7 @@ export class GeminiLiveVoicePipeline {
         label: trackLabel,
         isBluetooth: Boolean(this.activeMicInfo.isBluetooth),
         routingMode: this.audioRoutingMode,
+        highpassHz: this.micHighpassNode ? 90 : null,
         preferredMicDeviceId:
           this.preferredMicDeviceId === 'auto'
             ? 'auto'
@@ -1194,6 +1291,57 @@ export class GeminiLiveVoicePipeline {
     );
 
     this.onAudioHardwareUpdate(this.activeMicInfo, this.enumeratedAudioInputs);
+  }
+
+  /**
+   * Called when the user turns the phone screen off / backgrounds the tab during an active session.
+   * Ensures the persistent MediaSession `<audio>` anchor and WebAudio context stay running so
+   * Android Chrome keeps the foreground media/mic service alive without freezing or muting audio.
+   */
+  ensureBackgroundKeepAlive() {
+    if (!this.isActive) return;
+    if (this.audioCtx && this.audioCtx.state === 'suspended' && typeof this.audioCtx.resume === 'function') {
+      this.audioCtx.resume().catch(() => {});
+    }
+    if (!this.mediaAnchorIntentionallyPaused) {
+      this.startMediaSessionAnchor().catch(() => {});
+    }
+    const trackSnap = this._getMicTrackSnapshot();
+    debugLogger.log(
+      'info',
+      'screen_off_keepalive',
+      'Keeping MediaSession anchor, AudioContext & mic active with screen off',
+      {
+        audioCtxState: this.audioCtx ? this.audioCtx.state : null,
+        anchorPlaying: Boolean(this.mediaAnchorAudio && !this.mediaAnchorAudio.paused),
+        routingMode: this.audioRoutingMode,
+        ...(trackSnap ? { micTrack: trackSnap } : {})
+      }
+    );
+  }
+
+  /**
+   * Called when the phone screen turns back on / tab becomes visible again.
+   * Seamlessly restores any mic track that Android killed while locked, resumes AudioContext,
+   * and re-syncs the MediaSession anchor without resetting the current word.
+   */
+  async recoverAfterVisibilityRestore() {
+    if (this.audioCtx && this.audioCtx.state === 'suspended' && typeof this.audioCtx.resume === 'function') {
+      await this.audioCtx.resume().catch(() => {});
+    }
+    if (!this.mediaAnchorIntentionallyPaused) {
+      await this.startMediaSessionAnchor().catch(() => {});
+    }
+    const tracks = this.micStream ? this.micStream.getAudioTracks() : [];
+    const micDead = tracks.length === 0 || tracks.every((t) => t.readyState === 'ended');
+    if (this.micReacquirePendingOnVisible || micDead) {
+      this.micReacquirePendingOnVisible = false;
+      try {
+        await this._acquireAndBindMicrophone('visibility_restore');
+      } catch (err) {
+        debugLogger.log('error', 'mic_visibility_restore_failed', err.message || String(err));
+      }
+    }
   }
 
   _processMicFrameWithVad(float32Samples, rawRms) {
@@ -1951,12 +2099,18 @@ export class GeminiLiveVoicePipeline {
                 micStats: stats
               }
             );
-            if (stats && stats.frames >= 40 && stats.rawMaxRms < 0.05 && this.micStream) {
+            if (
+              stats &&
+              stats.frames >= 40 &&
+              stats.rawMaxRms < 0.05 &&
+              this.micStream &&
+              !this._isDocumentHidden()
+            ) {
               const trackSnap = this._getMicTrackSnapshot();
               debugLogger.log(
                 'warn',
                 'mic_signal_low_reacquire',
-                `Mic signal dropped near-silent (maxRms=${stats.rawMaxRms}); re-acquiring Bluetooth/mic hardware`,
+                `Mic signal dropped near-silent (maxRms=${stats.rawMaxRms}); re-acquiring mic hardware`,
                 { micStats: stats, ...(trackSnap ? { micTrack: trackSnap } : {}) }
               );
               this.initAudioHardware(true).catch(() => {});
@@ -2029,12 +2183,19 @@ export class GeminiLiveVoicePipeline {
           net: getNetworkSnapshot()
         }
       );
-      if (stats && stats.frames >= 40 && stats.rawMaxRms < 0.05 && this.micStream) {
+      if (
+        stats &&
+        stats.frames >= 40 &&
+        stats.rawMaxRms < 0.05 &&
+        this.micStream &&
+        !this._isDocumentHidden()
+      ) {
+        const trackSnap = this._getMicTrackSnapshot();
         debugLogger.log(
           'warn',
           'mic_signal_low_reacquire',
-          `Mic signal dropped near-silent (maxRms=${stats.rawMaxRms}); re-acquiring Bluetooth/mic hardware`,
-          { micStats: stats }
+          `Mic signal dropped near-silent (maxRms=${stats.rawMaxRms}); re-acquiring mic hardware`,
+          { micStats: stats, ...(trackSnap ? { micTrack: trackSnap } : {}) }
         );
         this.initAudioHardware(true).catch(() => {});
       }
@@ -3027,8 +3188,10 @@ export class GeminiLiveVoicePipeline {
     this.currentTurnUserTranscript = '';
     this.currentTurnInterimUserTranscript = '';
     this.lastCountdownText = '';
-    // 280ms post-playback cooldown blocks Phone Speakerphone room reverb / AGC release from falsely triggering speech onset
-    this.postPlaybackCooldownUntil = skipCooldown ? 0 : performance.now() + 280;
+    // 350ms post-playback decay in `car_a2dp` ensures car cabin speaker reverb dies out cleanly
+    // before opening the phone mic (zero echo without triggering Android VOICE_COMMUNICATION!)
+    const cooldownMs = this.audioRoutingMode === 'car_a2dp' ? 350 : 280;
+    this.postPlaybackCooldownUntil = skipCooldown ? 0 : performance.now() + cooldownMs;
 
     this._emitState('listening', customLabel || this._defaultListeningLabel());
   }
@@ -3458,7 +3621,7 @@ export class GeminiLiveVoicePipeline {
     if (!this.isActive || this.wordTerminalActionLocked || !this.currentWord) {
       return false;
     }
-    if (source === 'button') {
+    if (source === 'button' || String(source).startsWith('steering')) {
       this.playChime('ack');
     }
 
@@ -3810,6 +3973,7 @@ export class GeminiLiveVoicePipeline {
       return false;
     }
     try {
+      this.mediaAnchorIntentionallyPaused = false;
       if (!this.mediaAnchorBlobUrl) {
         const wavBytes = buildSilentWavBytes(12, 8000);
         const blob = new Blob([wavBytes], { type: 'audio/wav' });
@@ -3826,6 +3990,68 @@ export class GeminiLiveVoicePipeline {
         el.setAttribute('aria-hidden', 'true');
         el.style.display = 'none';
         el.src = this.mediaAnchorBlobUrl;
+
+        // Auto-recover if Android transiently pauses the anchor during a Bluetooth route/focus glitch,
+        // while never fighting an intentional Pause triggered by the user or car Play/Pause button.
+        el.addEventListener('pause', () => {
+          setTimeout(() => {
+            if (
+              this.mediaAnchorAudio !== el ||
+              this.mediaAnchorIntentionallyPaused ||
+              !this.isActive ||
+              !el.paused
+            ) {
+              return;
+            }
+            debugLogger.log(
+              'warn',
+              'media_anchor_unexpected_pause',
+              'MediaSession anchor was unexpectedly paused by OS/Bluetooth; auto-resuming',
+              { hidden: this._isDocumentHidden(), routingMode: this.audioRoutingMode }
+            );
+            el.play().catch(() => {});
+          }, 250);
+        });
+
+        // Background-safe heartbeat driven by Chromium's media pipeline (continues even with screen off!):
+        // keeps car AVRCP playback timer alive and immediately resumes AudioContext if suspended.
+        el.addEventListener('timeupdate', () => {
+          if (this.mediaAnchorAudio !== el || el.paused || this.mediaAnchorIntentionallyPaused) {
+            return;
+          }
+          const now =
+            typeof performance !== 'undefined' && typeof performance.now === 'function'
+              ? performance.now()
+              : Date.now();
+          if (now - (this._lastAnchorPosSyncPerfMs || 0) < 2500) {
+            return;
+          }
+          this._lastAnchorPosSyncPerfMs = now;
+          if (
+            this.isActive &&
+            this.audioCtx &&
+            this.audioCtx.state === 'suspended' &&
+            typeof this.audioCtx.resume === 'function'
+          ) {
+            this.audioCtx.resume().catch(() => {});
+          }
+          if (
+            typeof navigator !== 'undefined' &&
+            'mediaSession' in navigator &&
+            typeof navigator.mediaSession.setPositionState === 'function'
+          ) {
+            try {
+              const dur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : 12;
+              const pos = Math.max(0, Math.min(dur - 0.05, Number(el.currentTime) || 0));
+              navigator.mediaSession.setPositionState({
+                duration: dur,
+                playbackRate: 1,
+                position: pos
+              });
+            } catch (_) {}
+          }
+        });
+
         if (document.body) {
           document.body.appendChild(el);
         }
@@ -3854,6 +4080,7 @@ export class GeminiLiveVoicePipeline {
   }
 
   pauseMediaSessionAnchor() {
+    this.mediaAnchorIntentionallyPaused = true;
     if (this.mediaAnchorAudio && !this.mediaAnchorAudio.paused) {
       try {
         this.mediaAnchorAudio.pause();
@@ -3862,6 +4089,7 @@ export class GeminiLiveVoicePipeline {
   }
 
   stopMediaSessionAnchor() {
+    this.mediaAnchorIntentionallyPaused = true;
     if (this.mediaAnchorAudio) {
       try {
         this.mediaAnchorAudio.pause();
@@ -3893,6 +4121,12 @@ export class GeminiLiveVoicePipeline {
         this.micSourceNode.disconnect();
       } catch (_) {}
       this.micSourceNode = null;
+    }
+    if (this.micHighpassNode) {
+      try {
+        this.micHighpassNode.disconnect();
+      } catch (_) {}
+      this.micHighpassNode = null;
     }
     if (this.micStream) {
       this.micStream.getTracks().forEach((t) => t.stop());

@@ -14,12 +14,12 @@
  */
 
 import { computeDeterministicScore, computeFsrsV5, scoreLabel } from './fsrs.js';
-import { APP_VERSION, debugLogger } from './debug-logger.js?v=29';
+import { APP_VERSION, debugLogger } from './debug-logger.js?v=30';
 import {
   ENABLE_USER_ASK_BACK_FLOW,
   GeminiLiveVoicePipeline
-} from './live-audio.js?v=29';
-import { numberedPinyinToToneMarks } from './pinyin-utils.js?v=29';
+} from './live-audio.js?v=30';
+import { numberedPinyinToToneMarks } from './pinyin-utils.js?v=30';
 import { SAMPLE_TAIWAN_BATCH } from './sample-vocab.js';
 
 function escapeRegExp(str = '') {
@@ -527,6 +527,8 @@ const STORAGE_KEYS = {
   VOICE_NAME: 'tw_tutor_voice_name',
   PREFERRED_LIVE_MODEL: 'tw_tutor_preferred_live_model',
   AUDIO_ROUTING_MODE: 'tw_tutor_audio_routing_mode',
+  AUDIO_ROUTING_V30_MIGRATED: 'tw_tutor_audio_routing_v30_migrated',
+  SCREEN_BEHAVIOR: 'tw_tutor_screen_behavior',
   MIC_DEVICE_ID: 'tw_tutor_mic_device_id',
   WORD_SENTENCE_CACHE: 'tw_tutor_word_sentences_v1'
 };
@@ -580,10 +582,23 @@ export class MandarinTutorApp {
       }
     });
 
+    // One-time v30 migration: upgrade v29's default `'bluetooth_hfp'` (which caused Android Chrome to
+    // suspend Car BT Audio A2DP and fall back to phone speaker) to `'car_a2dp'`, while preserving any
+    // explicit choice the user saves afterward!
     const rawRouting = localStorage.getItem(STORAGE_KEYS.AUDIO_ROUTING_MODE);
-    const savedRouting = rawRouting === 'voice_comm' ? 'voice_comm' : 'bluetooth_hfp';
-    if (rawRouting !== savedRouting) {
+    const v30Migrated = localStorage.getItem(STORAGE_KEYS.AUDIO_ROUTING_V30_MIGRATED) === '1';
+    let savedRouting = 'car_a2dp';
+    if (!v30Migrated) {
+      savedRouting = rawRouting === 'voice_comm' ? 'voice_comm' : 'car_a2dp';
       localStorage.setItem(STORAGE_KEYS.AUDIO_ROUTING_MODE, savedRouting);
+      localStorage.setItem(STORAGE_KEYS.AUDIO_ROUTING_V30_MIGRATED, '1');
+    } else if (rawRouting === 'voice_comm' || rawRouting === 'bluetooth_hfp') {
+      savedRouting = rawRouting;
+    } else {
+      savedRouting = 'car_a2dp';
+      if (rawRouting !== savedRouting) {
+        localStorage.setItem(STORAGE_KEYS.AUDIO_ROUTING_MODE, savedRouting);
+      }
     }
     const savedMicId = localStorage.getItem(STORAGE_KEYS.MIC_DEVICE_ID) || 'auto';
     this.pipeline.setAudioConfig({
@@ -600,7 +615,8 @@ export class MandarinTutorApp {
     debugLogger.log('info', 'app_boot', `Mandarin Driving Tutor ${APP_VERSION} booted`, {
       preferredLiveModel: this.liveAuth.preferredLiveModel,
       voiceName: this.liveAuth.voiceName,
-      audioRoutingMode: savedRouting
+      audioRoutingMode: savedRouting,
+      screenBehavior: this.getScreenBehavior()
     });
     this.refreshBackendStatus();
   }
@@ -677,6 +693,7 @@ export class MandarinTutorApp {
       inputVoiceName: document.getElementById('input-voice-name'),
       inputLiveModel: document.getElementById('input-live-model'),
       inputAudioRouting: document.getElementById('input-audio-routing'),
+      inputScreenBehavior: document.getElementById('input-screen-behavior'),
       inputMicDevice: document.getElementById('input-mic-device'),
       btnRefreshMics: document.getElementById('btn-refresh-mics'),
       activeMicStatusHint: document.getElementById('active-mic-status-hint'),
@@ -873,9 +890,11 @@ export class MandarinTutorApp {
     const modeLabel =
       micInfo.routingMode === 'voice_comm'
         ? 'Phone Speaker'
-        : micInfo.isBluetooth
-        ? 'Bluetooth Call'
-        : 'Bluetooth / Auto';
+        : micInfo.routingMode === 'bluetooth_hfp'
+        ? micInfo.isBluetooth
+          ? 'BT Call (HFP)'
+          : 'BT Call / Auto'
+        : 'Car BT Media';
     const micLabel = micInfo.label || 'Not initialized';
 
     if (this.els && this.els.activeAudioPill) {
@@ -883,10 +902,12 @@ export class MandarinTutorApp {
         this.els.activeAudioPill.textContent =
           micInfo.routingMode === 'voice_comm'
             ? 'Audio: Phone Speakerphone Only'
-            : 'Audio: Bluetooth Call / Earbuds (Auto)';
+            : micInfo.routingMode === 'bluetooth_hfp'
+            ? 'Audio: Bluetooth Call (HFP Mic)'
+            : 'Audio: Car Bluetooth Media (A2DP)';
       } else {
         const shortMic =
-          micLabel.length > 24 ? `${micLabel.slice(0, 23)}…` : micLabel;
+          micLabel.length > 22 ? `${micLabel.slice(0, 21)}…` : micLabel;
         this.els.activeAudioPill.textContent = `Audio: ${modeLabel} · ${shortMic}`;
       }
     }
@@ -894,7 +915,7 @@ export class MandarinTutorApp {
     if (this.els && this.els.activeMicStatusHint) {
       this.els.activeMicStatusHint.textContent =
         micLabel === 'Not initialized'
-          ? `Mode: ${modeLabel} · Auto-connects Bluetooth when session starts`
+          ? `Mode: ${modeLabel} · Plays over Car BT Audio (A2DP) & uses phone mic`
           : `Active mic: "${micLabel}" (AEC=${Boolean(micInfo.echoCancellation)}, NS=${Boolean(micInfo.noiseSuppression)})`;
     }
 
@@ -903,7 +924,7 @@ export class MandarinTutorApp {
         localStorage.getItem(STORAGE_KEYS.MIC_DEVICE_ID) ||
         this.pipeline.preferredMicDeviceId ||
         'auto';
-      const currentOptions = [{ value: 'auto', text: 'Auto (Bluetooth First, Speaker Fallback)' }];
+      const currentOptions = [{ value: 'auto', text: 'Auto (Recommended for Selected Mode)' }];
       for (const inp of inputs) {
         if (inp.deviceId) {
           currentOptions.push({
@@ -923,6 +944,12 @@ export class MandarinTutorApp {
         this.els.inputMicDevice.appendChild(optEl);
       }
     }
+  }
+
+  getScreenBehavior() {
+    return localStorage.getItem(STORAGE_KEYS.SCREEN_BEHAVIOR) === 'keep_awake'
+      ? 'keep_awake'
+      : 'allow_screen_off';
   }
 
   getStudyMode() {
@@ -1017,7 +1044,11 @@ export class MandarinTutorApp {
     }
     if (this.els.inputAudioRouting) {
       const savedMode = localStorage.getItem(STORAGE_KEYS.AUDIO_ROUTING_MODE);
-      this.els.inputAudioRouting.value = savedMode === 'voice_comm' ? 'voice_comm' : 'bluetooth_hfp';
+      this.els.inputAudioRouting.value =
+        savedMode === 'voice_comm' || savedMode === 'bluetooth_hfp' ? savedMode : 'car_a2dp';
+    }
+    if (this.els.inputScreenBehavior) {
+      this.els.inputScreenBehavior.value = this.getScreenBehavior();
     }
     if (this.els.inputMicDevice) {
       this.els.inputMicDevice.value = localStorage.getItem(STORAGE_KEYS.MIC_DEVICE_ID) || 'auto';
@@ -1037,10 +1068,15 @@ export class MandarinTutorApp {
     const tocflLevel = this.els.inputTocflLevel.value.trim() || '2';
     const voiceName = this.els.inputVoiceName.value.trim() || 'Aoede';
     const preferredLiveModel = this.els.inputLiveModel ? this.els.inputLiveModel.value : 'auto';
+    const rawRoutingVal = this.els.inputAudioRouting ? this.els.inputAudioRouting.value : 'car_a2dp';
     const audioRoutingMode =
-      this.els.inputAudioRouting && this.els.inputAudioRouting.value === 'voice_comm'
-        ? 'voice_comm'
-        : 'bluetooth_hfp';
+      rawRoutingVal === 'voice_comm' || rawRoutingVal === 'bluetooth_hfp'
+        ? rawRoutingVal
+        : 'car_a2dp';
+    const screenBehavior =
+      this.els.inputScreenBehavior && this.els.inputScreenBehavior.value === 'keep_awake'
+        ? 'keep_awake'
+        : 'allow_screen_off';
     const micDeviceId = this.els.inputMicDevice ? this.els.inputMicDevice.value : 'auto';
 
     const routingOrMicChanged =
@@ -1057,6 +1093,8 @@ export class MandarinTutorApp {
     localStorage.setItem(STORAGE_KEYS.VOICE_NAME, voiceName);
     localStorage.setItem(STORAGE_KEYS.PREFERRED_LIVE_MODEL, preferredLiveModel);
     localStorage.setItem(STORAGE_KEYS.AUDIO_ROUTING_MODE, audioRoutingMode);
+    localStorage.setItem(STORAGE_KEYS.AUDIO_ROUTING_V30_MIGRATED, '1');
+    localStorage.setItem(STORAGE_KEYS.SCREEN_BEHAVIOR, screenBehavior);
     localStorage.setItem(STORAGE_KEYS.MIC_DEVICE_ID, micDeviceId);
     this.syncStudyModeUi();
 
@@ -1064,6 +1102,14 @@ export class MandarinTutorApp {
       routingMode: audioRoutingMode,
       preferredDeviceId: micDeviceId
     });
+
+    if (this.sessionActive && !this.sessionPaused) {
+      if (screenBehavior === 'keep_awake') {
+        this.requestWakeLock().catch(() => {});
+      } else {
+        this.releaseWakeLock().catch(() => {});
+      }
+    }
 
     if (routingOrMicChanged && this.pipeline.micStream) {
       try {
@@ -1087,6 +1133,7 @@ export class MandarinTutorApp {
       voiceName,
       preferredLiveModel,
       audioRoutingMode,
+      screenBehavior,
       micDeviceId: micDeviceId === 'auto' ? 'auto' : micDeviceId.slice(0, 10)
     });
 
@@ -1981,8 +2028,36 @@ ${prevBlock}
   }
 
   /**
-   * Restarts the entire practice flow for the CURRENT word from the very beginning (Phase 1 English prompt),
-   * triggered by the car steering-wheel / Bluetooth earbud `Previous` (`previoustrack` / `seekbackward`) button.
+   * Repeats the tutor's most recent prompt/question/correction (without resetting back to Phase 1),
+   * triggered by the car display / steering-wheel / Bluetooth `Back` (`previoustrack` / `seekbackward`) button.
+   */
+  async repeatLastPromptFromMediaControl(reason = 'steering_previoustrack') {
+    if (!this.sessionActive || !Array.isArray(this.batch) || !this.batch[this.currentIndex]) {
+      return;
+    }
+    if (this.sessionPaused) {
+      this.sessionPaused = false;
+      if (this.els && this.els.btnPauseResume) {
+        this.els.btnPauseResume.textContent = 'Pause';
+      }
+      this.pipeline.startMediaSessionAnchor().catch(() => {});
+      this._setMediaSessionPlaybackState('playing');
+      this.showToast(`Resuming Word #${this.currentIndex + 1}`, 'info');
+      await this.launchCurrentWord();
+      return;
+    }
+
+    this.pipeline.startMediaSessionAnchor().catch(() => {});
+    const repeated = this.pipeline.repeatLastTutorPrompt(reason);
+    if (!repeated) {
+      await this.launchCurrentWord();
+    } else {
+      this.showToast('Repeating last prompt', 'info');
+    }
+  }
+
+  /**
+   * Restarts the entire practice flow for the CURRENT word from the very beginning (Phase 1 English prompt).
    */
   async restartCurrentWord(reason = 'steering_wheel_prev') {
     if (!this.sessionActive || !Array.isArray(this.batch) || !this.batch[this.currentIndex]) {
@@ -2228,9 +2303,15 @@ ${prevBlock}
   }
 
   /**
-   * Screen Wake Lock API so the Pixel 9 never locks or kills the WebSocket while on a car mount.
+   * Screen Wake Lock API (active only when Screen Behavior is set to `keep_awake`).
+   * When set to `allow_screen_off` (default), the phone screen can dim/turn off to save battery
+   * while the MediaSession audio anchor keeps the driving session running in the background.
    */
   async requestWakeLock() {
+    if (this.getScreenBehavior() !== 'keep_awake') {
+      await this.releaseWakeLock();
+      return;
+    }
     if ('wakeLock' in navigator) {
       try {
         this.wakeLockSentinel = await navigator.wakeLock.request('screen');
@@ -2249,12 +2330,19 @@ ${prevBlock}
 
   setupWakeLockLifecycle() {
     document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'visible' && this.sessionActive && !this.sessionPaused) {
+      if (!this.sessionActive || this.sessionPaused) return;
+
+      if (document.visibilityState === 'hidden') {
+        this.pipeline.ensureBackgroundKeepAlive();
+        this._bindMediaSessionActionHandlers();
+        this._setMediaSessionPlaybackState('playing');
+        return;
+      }
+
+      if (document.visibilityState === 'visible') {
         this.requestWakeLock();
-        if (this.pipeline.audioCtx && this.pipeline.audioCtx.state === 'suspended') {
-          this.pipeline.audioCtx.resume().catch(() => {});
-        }
-        this.pipeline.startMediaSessionAnchor().catch(() => {});
+        this._bindMediaSessionActionHandlers();
+        this.pipeline.recoverAfterVisibilityRestore().catch(() => {});
         if (this.pipeline.isDisconnected()) {
           this.pipeline.reconnectCurrentWord().catch(() => {});
         }
@@ -2273,10 +2361,13 @@ ${prevBlock}
     try {
       navigator.mediaSession.playbackState = state;
       if (state === 'playing' && typeof navigator.mediaSession.setPositionState === 'function') {
+        const anchor = this.pipeline ? this.pipeline.mediaAnchorAudio : null;
+        const dur = anchor && Number.isFinite(anchor.duration) && anchor.duration > 0 ? anchor.duration : 12;
+        const pos = anchor ? Math.max(0, Math.min(dur - 0.05, Number(anchor.currentTime) || 0)) : 0;
         navigator.mediaSession.setPositionState({
-          duration: 12,
+          duration: dur,
           playbackRate: 1,
-          position: 0
+          position: pos
         });
       }
     } catch (_) {}
@@ -2315,7 +2406,7 @@ ${prevBlock}
     );
 
     if (actionName === 'previoustrack' || actionName === 'seekbackward') {
-      this.restartCurrentWord(`steering_${actionName}`);
+      this.repeatLastPromptFromMediaControl(`steering_${actionName}`);
       return;
     }
     if (actionName === 'nexttrack' || actionName === 'seekforward') {
@@ -2323,7 +2414,17 @@ ${prevBlock}
       return;
     }
     if (actionName === 'play') {
-      if (this.sessionPaused) this.togglePauseSession(false);
+      if (this.sessionPaused) {
+        this.togglePauseSession(false);
+      } else {
+        // If Android transiently paused the MediaSession anchor (causing the car display to show Play `>`),
+        // tapping Play on the car screen immediately restores active playback & audio!
+        this.pipeline.startMediaSessionAnchor().catch(() => {});
+        if (this.pipeline.audioCtx && this.pipeline.audioCtx.state === 'suspended') {
+          this.pipeline.audioCtx.resume().catch(() => {});
+        }
+        this._setMediaSessionPlaybackState('playing');
+      }
       return;
     }
     if (actionName === 'pause') {
@@ -2339,31 +2440,34 @@ ${prevBlock}
     }
   }
 
+  _bindMediaSessionActionHandlers() {
+    if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+    const actions = [
+      'play',
+      'pause',
+      'stop',
+      'previoustrack',
+      'nexttrack',
+      'seekbackward',
+      'seekforward'
+    ];
+    for (const action of actions) {
+      try {
+        navigator.mediaSession.setActionHandler(action, () => {
+          this._handleHardwareMediaAction(action, 'mediaSession');
+        });
+      } catch (_) {}
+    }
+  }
+
   /**
-   * MediaSession API + Hardware Media Key (`keydown`) listeners so car steering-wheel and
+   * MediaSession API + Hardware Media Key (`keydown`) listeners so car display, steering-wheel, and
    * Bluetooth earbud Previous / Next / Play / Pause buttons control the tutor hands-free:
-   * - Previous (`previoustrack`, `seekbackward`, `MediaTrackPrevious`) -> Restart current word from Phase 1
-   * - Next (`nexttrack`, `seekforward`, `MediaTrackNext`) -> Skip to next word
+   * - Back (`previoustrack`, `seekbackward`, `MediaTrackPrevious`) -> Repeat last tutor prompt
+   * - Forward (`nexttrack`, `seekforward`, `MediaTrackNext`) -> Skip to next word
    */
   setupMediaSessionControls() {
-    if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
-      const actions = [
-        'play',
-        'pause',
-        'stop',
-        'previoustrack',
-        'nexttrack',
-        'seekbackward',
-        'seekforward'
-      ];
-      for (const action of actions) {
-        try {
-          navigator.mediaSession.setActionHandler(action, () => {
-            this._handleHardwareMediaAction(action, 'mediaSession');
-          });
-        } catch (_) {}
-      }
-    }
+    this._bindMediaSessionActionHandlers();
 
     if (typeof window !== 'undefined' && !this.mediaKeydownBound) {
       this.mediaKeydownBound = true;
@@ -2388,6 +2492,10 @@ ${prevBlock}
 
   updateMediaSessionMetadata(word) {
     if (typeof navigator === 'undefined' || !('mediaSession' in navigator) || !word) return;
+    this._bindMediaSessionActionHandlers();
+    if (!this.sessionPaused) {
+      this.pipeline.startMediaSessionAnchor().catch(() => {});
+    }
     try {
       if (typeof MediaMetadata !== 'undefined') {
         navigator.mediaSession.metadata = new MediaMetadata({

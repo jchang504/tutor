@@ -14,7 +14,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;700&family=Noto+Sans+TC:wght@500;700&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./index.css?v=29" />
+  <link rel="stylesheet" href="./index.css?v=30" />
 </head>
 <body>
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
@@ -78,8 +78,8 @@
             <div id="stage-progress-fill" class="progress-fill"></div>
           </div>
           <div class="stage-subbar">
-            <button id="active-audio-pill" class="audio-pill-btn" type="button" title="Tap to configure Bluetooth / Speakerphone Audio">
-              Audio: Bluetooth Call / Earbuds (Auto)
+            <button id="active-audio-pill" class="audio-pill-btn" type="button" title="Tap to configure Car Bluetooth / Speakerphone Audio">
+              Audio: Car Bluetooth Media (A2DP)
             </button>
             <div class="study-mode-toggle" role="group" aria-label="Study Mode">
               <button id="btn-mode-mixed" class="study-mode-btn active" type="button" aria-pressed="true">
@@ -265,11 +265,23 @@
         <div class="field-group">
           <label for="input-audio-routing">Audio Routing Mode</label>
           <select id="input-audio-routing">
-            <option value="bluetooth_hfp" selected>Bluetooth Call / Earbuds (Default — Auto-Uses Bluetooth, Falls Back to Speaker)</option>
+            <option value="car_a2dp" selected>Car Bluetooth Media / Auto (Recommended — Car Speakers + Phone Mic)</option>
+            <option value="bluetooth_hfp">Bluetooth Call / Earbuds (HFP Mic — For Earbuds with Phone in Pocket)</option>
             <option value="voice_comm">Phone Speakerphone Only (Ignore Bluetooth)</option>
           </select>
           <span class="field-hint">
-            Automatically connects to your car's Bluetooth hands-free mic/speakers or Bluetooth earbuds (with steering-wheel &amp; phone call volume controls), and falls back to the Pixel speakerphone when no Bluetooth device is connected.
+            <strong>Car Bluetooth Media (A2DP)</strong> keeps your phone in stereo Media mode so tutor audio plays through your car's <strong>BT Audio</strong> speakers (never phone speaker) with working car screen &amp; steering-wheel Back (repeat) / Forward (skip) buttons, using the phone's mic with a 90Hz road-noise filter. Switch to <strong>Bluetooth Call (HFP)</strong> only if wearing earbuds with your phone in a pocket.
+          </span>
+        </div>
+
+        <div class="field-group">
+          <label for="input-screen-behavior">Phone Screen Behavior While Driving</label>
+          <select id="input-screen-behavior">
+            <option value="allow_screen_off" selected>Allow Screen Off (Recommended with Car Display — Saves Battery)</option>
+            <option value="keep_awake">Keep Phone Screen On (Wake Lock)</option>
+          </select>
+          <span class="field-hint">
+            Keeps audio &amp; car controls active when the screen turns off. For best screen-off mic reliability on Android/Pixel, set Chrome's battery usage to <strong>Unrestricted</strong> (Settings &rarr; Apps &rarr; Chrome &rarr; App battery usage).
           </span>
         </div>
 
@@ -277,7 +289,7 @@
           <label for="input-mic-device">Microphone Input Override</label>
           <div style="display:flex; gap:6px;">
             <select id="input-mic-device" style="flex:1;">
-              <option value="auto" selected>Auto (Bluetooth First, Speaker Fallback)</option>
+              <option value="auto" selected>Auto (Recommended for Selected Mode)</option>
             </select>
             <button id="btn-refresh-mics" class="btn-secondary" type="button" style="padding:0 10px;">Scan</button>
           </div>
@@ -436,7 +448,7 @@
     </div>
   </div>
 
-  <script type="module" src="./app.js?v=29"></script>
+  <script type="module" src="./app.js?v=30"></script>
   <script>
     if ('serviceWorker' in navigator) {
       let refreshing = false;
