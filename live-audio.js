@@ -20,8 +20,8 @@
  *    Back (repeat last prompt) & Forward (skip word) controls and screen-off background operation.
  */
 
-import { debugLogger, getNetworkSnapshot } from './debug-logger.js?v=30';
-import { numberedPinyinToToneMarks } from './pinyin-utils.js?v=30';
+import { debugLogger, getNetworkSnapshot } from './debug-logger.js?v=31';
+import { numberedPinyinToToneMarks } from './pinyin-utils.js?v=31';
 
 const LIVE_WS_ENDPOINT =
   'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent';

@@ -22,6 +22,19 @@
 const TAB_VOCAB = 'Vocab';
 const TAB_LOG = 'ReviewLog';
 const TAB_SETTINGS = 'Settings';
+const TAB_FEEDBACK = 'Feedback';
+
+const FEEDBACK_HEADERS = [
+  'id',
+  'created_at',
+  'status',
+  'app_version',
+  'feedback',
+  'context',
+  'logs',
+  'agent_notes',
+  'resolved_at'
+];
 
 const TOCFL_JSONL_URL = 'https://raw.githubusercontent.com/PSeitz/tocfl/master/tocfl_words.json';
 
@@ -167,6 +180,14 @@ function setupSheet() {
     }
   }
 
+  let feedbackSheet = ss.getSheetByName(TAB_FEEDBACK);
+  if (!feedbackSheet) {
+    feedbackSheet = ss.insertSheet(TAB_FEEDBACK);
+    feedbackSheet.appendRow(FEEDBACK_HEADERS);
+    feedbackSheet.getRange(1, 1, 1, FEEDBACK_HEADERS.length).setFontWeight('bold').setBackground('#f3f4f6');
+    feedbackSheet.setFrozenRows(1);
+  }
+
   const pinyinStats = normalizeSheetPinyinToToneMarks_();
   return {
     ok: true,
@@ -227,6 +248,12 @@ function doPost(e) {
 
       case 'update_settings':
         return jsonResponse(handleUpdateSettings_(body));
+
+      case 'submit_feedback':
+        return jsonResponse(handleSubmitFeedback_(body));
+
+      case 'list_feedback':
+        return jsonResponse(handleListFeedback_(body));
 
       default:
         return jsonResponse({ ok: false, error: 'Unknown action: ' + action });
@@ -303,6 +330,86 @@ function handleUpdateSettings_(body) {
     }
   });
   return { ok: true, settings: getSettings_() };
+}
+
+/**
+ * Appends an in-app user feedback prompt + optional diagnostic logs to the `Feedback` tab
+ * for automated review & iteration by Antigravity.
+ */
+function handleSubmitFeedback_(body) {
+  const feedbackText = String(body.feedback || '').trim();
+  if (!feedbackText) {
+    throw new Error('Feedback text is required.');
+  }
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  let sheet = ss.getSheetByName(TAB_FEEDBACK);
+  if (!sheet) {
+    sheet = ss.insertSheet(TAB_FEEDBACK);
+    sheet.appendRow(FEEDBACK_HEADERS);
+    sheet.getRange(1, 1, 1, FEEDBACK_HEADERS.length).setFontWeight('bold').setBackground('#f3f4f6');
+    sheet.setFrozenRows(1);
+  }
+
+  const nowIso = new Date().toISOString();
+  const id = String(body.id || ('fb_' + new Date().getTime() + '_' + Math.floor(Math.random() * 10000)));
+  const appVersion = String(body.app_version || body.appVersion || '').trim();
+  const contextStr =
+    typeof body.context === 'string'
+      ? body.context.slice(0, 4000)
+      : JSON.stringify(body.context || {}).slice(0, 4000);
+  // Keep well under Google Sheets' 50,000-character per-cell limit
+  const logsStr = String(body.logs || '').slice(0, 45000);
+
+  sheet.appendRow([
+    id,
+    nowIso,
+    'pending',
+    appVersion,
+    feedbackText.slice(0, 10000),
+    contextStr,
+    logsStr,
+    '',
+    ''
+  ]);
+  SpreadsheetApp.flush();
+
+  return {
+    ok: true,
+    id: id,
+    created_at: nowIso,
+    status: 'pending',
+    storage: TAB_FEEDBACK
+  };
+}
+
+/**
+ * Returns the most recent feedback submissions (without bulky raw logs) so the PWA can show
+ * live `pending` / `in_progress` / `done` status and Antigravity's resolution notes.
+ */
+function handleListFeedback_(body) {
+  const limit = Math.max(1, Math.min(30, Number(body && body.limit) || 12));
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName(TAB_FEEDBACK);
+  if (!sheet || sheet.getLastRow() <= 1) {
+    return { ok: true, items: [] };
+  }
+  const data = sheet.getDataRange().getValues();
+  const items = [];
+  for (let i = data.length - 1; i >= 1 && items.length < limit; i--) {
+    const row = data[i];
+    if (!row[0] && !row[4]) continue;
+    items.push({
+      id: String(row[0] || ''),
+      created_at: String(row[1] || ''),
+      status: String(row[2] || 'pending'),
+      app_version: String(row[3] || ''),
+      feedback: String(row[4] || ''),
+      has_logs: Boolean(String(row[6] || '').trim()),
+      agent_notes: String(row[7] || ''),
+      resolved_at: String(row[8] || '')
+    });
+  }
+  return { ok: true, items: items };
 }
 
 /**

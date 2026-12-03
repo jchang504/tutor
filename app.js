@@ -14,12 +14,12 @@
  */
 
 import { computeDeterministicScore, computeFsrsV5, scoreLabel } from './fsrs.js';
-import { APP_VERSION, debugLogger } from './debug-logger.js?v=30';
+import { APP_VERSION, debugLogger } from './debug-logger.js?v=31';
 import {
   ENABLE_USER_ASK_BACK_FLOW,
   GeminiLiveVoicePipeline
-} from './live-audio.js?v=30';
-import { numberedPinyinToToneMarks } from './pinyin-utils.js?v=30';
+} from './live-audio.js?v=31';
+import { numberedPinyinToToneMarks } from './pinyin-utils.js?v=31';
 import { SAMPLE_TAIWAN_BATCH } from './sample-vocab.js';
 
 function escapeRegExp(str = '') {
@@ -530,7 +530,8 @@ const STORAGE_KEYS = {
   AUDIO_ROUTING_V30_MIGRATED: 'tw_tutor_audio_routing_v30_migrated',
   SCREEN_BEHAVIOR: 'tw_tutor_screen_behavior',
   MIC_DEVICE_ID: 'tw_tutor_mic_device_id',
-  WORD_SENTENCE_CACHE: 'tw_tutor_word_sentences_v1'
+  WORD_SENTENCE_CACHE: 'tw_tutor_word_sentences_v1',
+  FEEDBACK_HISTORY: 'tw_tutor_feedback_history_v1'
 };
 
 export class MandarinTutorApp {
@@ -548,6 +549,8 @@ export class MandarinTutorApp {
     this.lastScoredWordId = null;
     this.lastMediaKeyPerfMs = -1000;
     this.mediaKeydownBound = false;
+    this.feedbackSpeechRec = null;
+    this.isDictatingFeedback = false;
 
     window.addEventListener('beforeunload', () => {
       this.isPageUnloading = true;
@@ -715,10 +718,44 @@ export class MandarinTutorApp {
       btnNormalizePinyin: document.getElementById('btn-normalize-pinyin'),
       importResultBox: document.getElementById('import-result-box'),
 
+      btnOpenFeedback: document.getElementById('btn-open-feedback'),
+      drawerFeedback: document.getElementById('drawer-feedback'),
+      btnCloseFeedback: document.getElementById('btn-close-feedback'),
+      btnDictateFeedback: document.getElementById('btn-dictate-feedback'),
+      textareaFeedback: document.getElementById('textarea-feedback'),
+      chkFeedbackAttachLogs: document.getElementById('chk-feedback-attach-logs'),
+      feedbackSendStatus: document.getElementById('feedback-send-status'),
+      btnSubmitFeedback: document.getElementById('btn-submit-feedback'),
+      btnRefreshFeedback: document.getElementById('btn-refresh-feedback'),
+      feedbackHistoryList: document.getElementById('feedback-history-list'),
+
       toastContainer: document.getElementById('toast-container')
     };
 
     this.rawAnkiFileText = '';
+
+    if (this.els.btnOpenFeedback) {
+      this.els.btnOpenFeedback.addEventListener('click', () => this.openFeedbackDrawer());
+    }
+    if (this.els.btnCloseFeedback) {
+      this.els.btnCloseFeedback.addEventListener('click', () => this.closeFeedbackDrawer());
+    }
+    if (this.els.btnDictateFeedback) {
+      const hasSpeechRec =
+        typeof window !== 'undefined' &&
+        Boolean(window.SpeechRecognition || window.webkitSpeechRecognition);
+      if (!hasSpeechRec) {
+        this.els.btnDictateFeedback.classList.add('hidden');
+      } else {
+        this.els.btnDictateFeedback.addEventListener('click', () => this.toggleFeedbackDictation());
+      }
+    }
+    if (this.els.btnSubmitFeedback) {
+      this.els.btnSubmitFeedback.addEventListener('click', () => this.submitFeedbackToAntigravity());
+    }
+    if (this.els.btnRefreshFeedback) {
+      this.els.btnRefreshFeedback.addEventListener('click', () => this.refreshFeedbackHistory(true));
+    }
 
     if (this.els.btnModeMixed) {
       this.els.btnModeMixed.addEventListener('click', () => this.setStudyMode('mixed', true));
@@ -2956,6 +2993,269 @@ ${prevBlock}
     };
     syncAlertState();
     debugLogger.subscribe(() => syncAlertState());
+  }
+
+  _readLocalFeedbackHistory() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEYS.FEEDBACK_HISTORY);
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch (_) {
+      return [];
+    }
+  }
+
+  _saveLocalFeedbackHistory(items = []) {
+    try {
+      localStorage.setItem(STORAGE_KEYS.FEEDBACK_HISTORY, JSON.stringify(items.slice(0, 20)));
+    } catch (_) {}
+  }
+
+  openFeedbackDrawer() {
+    if (!this.els.drawerFeedback) return;
+    this.els.drawerFeedback.classList.remove('hidden');
+    if (this.els.feedbackSendStatus) {
+      this.els.feedbackSendStatus.textContent = '';
+    }
+    this.renderFeedbackHistory(this._readLocalFeedbackHistory());
+    this.refreshFeedbackHistory(false);
+  }
+
+  closeFeedbackDrawer() {
+    this._stopFeedbackDictation();
+    if (this.els.drawerFeedback) {
+      this.els.drawerFeedback.classList.add('hidden');
+    }
+  }
+
+  _stopFeedbackDictation() {
+    if (this.feedbackSpeechRec) {
+      try {
+        this.feedbackSpeechRec.stop();
+      } catch (_) {}
+      this.feedbackSpeechRec = null;
+    }
+    this.isDictatingFeedback = false;
+    if (this.els && this.els.btnDictateFeedback) {
+      this.els.btnDictateFeedback.classList.remove('is-recording');
+      this.els.btnDictateFeedback.textContent = 'Dictate';
+    }
+  }
+
+  toggleFeedbackDictation() {
+    if (this.isDictatingFeedback) {
+      this._stopFeedbackDictation();
+      return;
+    }
+    const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SpeechRec) {
+      this.showToast('Voice dictation not supported in this browser.', 'error');
+      return;
+    }
+    try {
+      const rec = new SpeechRec();
+      rec.lang = 'en-US';
+      rec.continuous = true;
+      rec.interimResults = false;
+      rec.onresult = (event) => {
+        let spoken = '';
+        for (let i = event.resultIndex; i < event.results.length; i++) {
+          if (event.results[i].isFinal && event.results[i][0]) {
+            spoken += event.results[i][0].transcript;
+          }
+        }
+        spoken = spoken.trim();
+        if (spoken && this.els.textareaFeedback) {
+          const cur = this.els.textareaFeedback.value.trim();
+          this.els.textareaFeedback.value = cur ? `${cur} ${spoken}` : spoken;
+        }
+      };
+      rec.onerror = (ev) => {
+        this._stopFeedbackDictation();
+        if (ev && ev.error && ev.error !== 'aborted' && ev.error !== 'no-speech') {
+          this.showToast(`Dictation error: ${ev.error}`, 'error');
+        }
+      };
+      rec.onend = () => {
+        this._stopFeedbackDictation();
+      };
+      this.feedbackSpeechRec = rec;
+      this.isDictatingFeedback = true;
+      if (this.els.btnDictateFeedback) {
+        this.els.btnDictateFeedback.classList.add('is-recording');
+        this.els.btnDictateFeedback.textContent = 'Stop Dictation';
+      }
+      rec.start();
+    } catch (err) {
+      this._stopFeedbackDictation();
+      this.showToast(err.message || 'Could not start dictation.', 'error');
+    }
+  }
+
+  renderFeedbackHistory(items = []) {
+    if (!this.els.feedbackHistoryList) return;
+    if (!Array.isArray(items) || items.length === 0) {
+      this.els.feedbackHistoryList.innerHTML =
+        '<p class="field-hint">No feedback sent yet.</p>';
+      return;
+    }
+    this.els.feedbackHistoryList.innerHTML = items
+      .slice(0, 12)
+      .map((item) => {
+        const statusRaw = String(item.status || 'pending').toLowerCase();
+        const statusCls =
+          statusRaw === 'done'
+            ? 'feedback-status-done'
+            : statusRaw === 'in_progress'
+            ? 'feedback-status-in_progress'
+            : 'feedback-status-pending';
+        const statusLabel = statusRaw.replace('_', ' ');
+        const ts = item.created_at ? String(item.created_at).slice(0, 16).replace('T', ' ') : '';
+        const ver = item.app_version ? ` · ${item.app_version}` : '';
+        const notesHtml = item.agent_notes
+          ? `<div class="feedback-item-notes">Antigravity: ${this.escapeHtml(item.agent_notes)}</div>`
+          : '';
+        return (
+          `<div class="feedback-item">` +
+          `<div class="feedback-item-head">` +
+          `<span class="field-hint">${this.escapeHtml(ts + ver)}</span>` +
+          `<span class="feedback-status-pill ${statusCls}">${this.escapeHtml(statusLabel)}</span>` +
+          `</div>` +
+          `<div class="feedback-item-body">${this.escapeHtml(item.feedback || '')}</div>` +
+          `${notesHtml}` +
+          `</div>`
+        );
+      })
+      .join('');
+  }
+
+  async refreshFeedbackHistory(notify = false) {
+    const gasUrl = (localStorage.getItem(STORAGE_KEYS.GAS_URL) || '').trim();
+    const secret = (localStorage.getItem(STORAGE_KEYS.SECRET) || '').trim();
+    const localItems = this._readLocalFeedbackHistory();
+    if (!gasUrl || !secret) {
+      this.renderFeedbackHistory(localItems);
+      return;
+    }
+    try {
+      const res = await this.callBackend('list_feedback', { limit: 12 });
+      const remoteItems = Array.isArray(res.items) ? res.items : [];
+      const seenIds = new Set(remoteItems.map((i) => i.id));
+      const merged = [...remoteItems, ...localItems.filter((i) => i.id && !seenIds.has(i.id))].slice(0, 20);
+      this._saveLocalFeedbackHistory(merged);
+      this.renderFeedbackHistory(merged);
+      if (notify) {
+        this.showToast(`Loaded ${merged.length} feedback item(s).`, 'info');
+      }
+    } catch (_) {
+      // Silently keep local history if deployed Apps Script hasn't been redeployed with `list_feedback` yet
+      this.renderFeedbackHistory(localItems);
+    }
+  }
+
+  async submitFeedbackToAntigravity() {
+    this._stopFeedbackDictation();
+    const feedbackText = this.els.textareaFeedback ? this.els.textareaFeedback.value.trim() : '';
+    if (!feedbackText) {
+      this.showToast('Please enter or dictate your feedback first.', 'error');
+      return;
+    }
+
+    const gasUrl = (localStorage.getItem(STORAGE_KEYS.GAS_URL) || '').trim();
+    const secret = (localStorage.getItem(STORAGE_KEYS.SECRET) || '').trim();
+    if (!gasUrl || !secret) {
+      this.showToast('Configure your Google Apps Script URL & Secret in Settings first.', 'error');
+      return;
+    }
+
+    const attachLogs = Boolean(
+      !this.els.chkFeedbackAttachLogs || this.els.chkFeedbackAttachLogs.checked
+    );
+    const id = `fb_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const createdAt = new Date().toISOString();
+    const curWord = this.batch[this.currentIndex];
+    const contextObj = {
+      appVersion: APP_VERSION,
+      studyMode: this.getStudyMode(),
+      audioRoutingMode: this.pipeline ? this.pipeline.audioRoutingMode : 'unknown',
+      screenBehavior: this.getScreenBehavior(),
+      sessionActive: Boolean(this.sessionActive),
+      currentWord: curWord ? curWord.traditional : null
+    };
+    const logsText = attachLogs ? debugLogger.formatForGemini(110, 16500) : '';
+
+    if (this.els.btnSubmitFeedback) this.els.btnSubmitFeedback.disabled = true;
+    if (this.els.feedbackSendStatus) this.els.feedbackSendStatus.textContent = 'Sending to Sheet...';
+
+    try {
+      let storageTarget = 'Feedback';
+      try {
+        await this.callBackend('submit_feedback', {
+          id,
+          created_at: createdAt,
+          app_version: APP_VERSION,
+          feedback: feedbackText,
+          context: contextObj,
+          logs: logsText
+        });
+      } catch (errPrimary) {
+        const msg = String(errPrimary && errPrimary.message ? errPrimary.message : errPrimary);
+        // Zero-redeploy fallback: if the deployed Apps Script doesn't have `submit_feedback` yet,
+        // store the feedback payload via the existing `update_settings` RPC under `FEEDBACK_<id>`
+        // (Antigravity's scheduled check reads BOTH `Feedback` tab and `Settings` `FEEDBACK_*` keys!).
+        if (/unknown action/i.test(msg)) {
+          storageTarget = 'Settings (auto-fallback)';
+          const fallbackPayload = JSON.stringify({
+            id,
+            created_at: createdAt,
+            status: 'pending',
+            app_version: APP_VERSION,
+            feedback: feedbackText.slice(0, 8000),
+            context: contextObj,
+            logs: logsText.slice(0, 34000)
+          });
+          await this.callBackend('update_settings', {
+            settings: {
+              [`FEEDBACK_${id}`]: fallbackPayload
+            }
+          });
+        } else {
+          throw errPrimary;
+        }
+      }
+
+      const newItem = {
+        id,
+        created_at: createdAt,
+        status: 'pending',
+        app_version: APP_VERSION,
+        feedback: feedbackText,
+        has_logs: attachLogs,
+        agent_notes: ''
+      };
+      const updatedHistory = [newItem, ...this._readLocalFeedbackHistory().filter((i) => i.id !== id)];
+      this._saveLocalFeedbackHistory(updatedHistory);
+      this.renderFeedbackHistory(updatedHistory);
+
+      if (this.els.textareaFeedback) this.els.textareaFeedback.value = '';
+      if (this.els.feedbackSendStatus) {
+        this.els.feedbackSendStatus.textContent = 'Queued! Antigravity checks every 15 min.';
+      }
+      debugLogger.log('info', 'feedback_submitted', `Queued feedback for Antigravity (${storageTarget})`, {
+        id,
+        storageTarget,
+        hasLogs: attachLogs,
+        chars: feedbackText.length
+      });
+      this.showToast('Feedback queued for Antigravity!', 'success');
+    } catch (err) {
+      if (this.els.feedbackSendStatus) {
+        this.els.feedbackSendStatus.textContent = `Send failed: ${err.message || err}`;
+      }
+      this.showToast(err.message || 'Could not queue feedback — try again when online.', 'error');
+    } finally {
+      if (this.els.btnSubmitFeedback) this.els.btnSubmitFeedback.disabled = false;
+    }
   }
 
   openLogsDrawer() {

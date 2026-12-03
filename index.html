@@ -14,7 +14,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;700&family=Noto+Sans+TC:wght@500;700&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./index.css?v=30" />
+  <link rel="stylesheet" href="./index.css?v=31" />
 </head>
 <body>
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
@@ -31,12 +31,15 @@
       </div>
 
       <div class="header-actions">
+        <button id="btn-open-feedback" class="icon-btn icon-btn-accent" type="button" aria-label="Send Feedback to Antigravity">
+          <span>Feedback</span>
+        </button>
         <button id="btn-open-logs" class="icon-btn" type="button" aria-label="Open Debug Logs for Gemini">
           <span id="logs-alert-dot" class="alert-dot hidden" aria-hidden="true"></span>
           <span>Logs</span>
         </button>
         <button id="btn-open-import" class="icon-btn" type="button" aria-label="Import Hanping or TOCFL Vocab">
-          <span>Sync Vocab</span>
+          <span>Sync</span>
         </button>
         <button id="btn-open-settings" class="icon-btn" type="button" aria-label="Open Backend Settings">
           <span>Settings</span>
@@ -448,7 +451,61 @@
     </div>
   </div>
 
-  <script type="module" src="./app.js?v=30"></script>
+  <!-- Send Feedback to Antigravity Modal Drawer -->
+  <div id="drawer-feedback" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="feedback-title">
+    <div class="modal-sheet">
+      <div class="modal-header">
+        <h2 id="feedback-title">Send Feedback to Antigravity</h2>
+        <button id="btn-close-feedback" class="btn-secondary" type="button">Close</button>
+      </div>
+
+      <div class="info-callout">
+        <strong>Automated App Iteration:</strong> Feedback sent here is queued in your Google Sheet's <code>Feedback</code> tab (with optional diagnostic logs). Antigravity polls for new items every 15 minutes, implements fixes, and pushes updates directly to this app.
+      </div>
+
+      <div class="form-grid">
+        <div class="field-group">
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:8px;">
+            <label for="textarea-feedback">What should Antigravity fix or improve?</label>
+            <button id="btn-dictate-feedback" class="btn-secondary btn-compact" type="button">
+              Dictate
+            </button>
+          </div>
+          <textarea
+            id="textarea-feedback"
+            class="feedback-textarea"
+            placeholder="e.g., Audio sounded great on car BT Audio, but make the chime slightly softer and add a slow-speech toggle..."
+          ></textarea>
+        </div>
+
+        <label style="display:flex; align-items:center; gap:8px; font-size:0.84rem; color:var(--text-secondary); cursor:pointer;">
+          <input id="chk-feedback-attach-logs" type="checkbox" checked />
+          <span>Attach diagnostic logs (redacted — helps Antigravity debug audio, Bluetooth &amp; network issues)</span>
+        </label>
+
+        <div class="modal-actions" style="justify-content:space-between; align-items:center;">
+          <span id="feedback-send-status" class="field-hint"></span>
+          <button id="btn-submit-feedback" class="btn-primary" type="button">
+            Queue for Antigravity
+          </button>
+        </div>
+
+        <div class="divider-line"></div>
+
+        <div class="field-group">
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:8px;">
+            <label>Recent Feedback Queue</label>
+            <button id="btn-refresh-feedback" class="btn-secondary btn-compact" type="button">Refresh</button>
+          </div>
+          <div id="feedback-history-list" class="feedback-history-list">
+            <p class="field-hint">No feedback sent yet.</p>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="./app.js?v=31"></script>
   <script>
     if ('serviceWorker' in navigator) {
       let refreshing = false;
@@ -460,7 +517,7 @@
         }
       });
       window.addEventListener('load', () => {
-        navigator.serviceWorker.register('./sw.js?v=29').then((reg) => {
+        navigator.serviceWorker.register('./sw.js?v=31').then((reg) => {
           reg.update().catch(() => {});
         }).catch(() => {});
       });
