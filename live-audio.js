@@ -20,8 +20,8 @@
  *    Back (repeat last prompt) & Forward (skip word) controls and screen-off background operation.
  */
 
-import { debugLogger, getNetworkSnapshot } from './debug-logger.js?v=33';
-import { numberedPinyinToToneMarks } from './pinyin-utils.js?v=33';
+import { debugLogger, getNetworkSnapshot } from './debug-logger.js?v=34';
+import { numberedPinyinToToneMarks } from './pinyin-utils.js?v=34';
 
 const LIVE_WS_ENDPOINT =
   'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent';
@@ -76,6 +76,67 @@ export function encodePcm16ChunksToWavBase64(base64Chunks = [], sampleRate = 160
     binary += String.fromCharCode.apply(null, wav.subarray(i, i + 0x8000));
   }
   return btoa(binary);
+}
+
+/**
+ * Computes RMS of a single base64-encoded 16-bit mono PCM chunk and trims long trailing
+ * silence/road-noise tails so REST WAV uploads stay compact and fast even on 3G cellular.
+ */
+export function trimTrailingSilencePcmChunks(
+  base64Chunks = [],
+  { minFloorRms = 0.018, peakRatio = 0.18, keepTailChunks = 3, maxChunks = 380 } = {}
+) {
+  if (!Array.isArray(base64Chunks) || base64Chunks.length === 0) return [];
+  const capped = base64Chunks.length > maxChunks ? base64Chunks.slice(0, maxChunks) : base64Chunks;
+  if (capped.length <= keepTailChunks + 2) return capped;
+
+  const rmsList = new Array(capped.length);
+  let maxRms = 0;
+  for (let idx = 0; idx < capped.length; idx++) {
+    const b64 = capped[idx];
+    if (!b64) {
+      rmsList[idx] = 0;
+      continue;
+    }
+    try {
+      const bin = atob(b64);
+      const samples = bin.length >> 1;
+      if (samples === 0) {
+        rmsList[idx] = 0;
+        continue;
+      }
+      let sumSq = 0;
+      let count = 0;
+      for (let i = 0; i < samples; i += 4) {
+        const lo = bin.charCodeAt(i * 2);
+        const hi = bin.charCodeAt(i * 2 + 1);
+        let int16 = (hi << 8) | lo;
+        if (int16 >= 0x8000) int16 -= 0x10000;
+        const s = int16 / 32768.0;
+        sumSq += s * s;
+        count += 1;
+      }
+      const r = count > 0 ? Math.sqrt(sumSq / count) : 0;
+      rmsList[idx] = r;
+      if (r > maxRms) maxRms = r;
+    } catch (_) {
+      rmsList[idx] = 0;
+    }
+  }
+
+  const cutoffRms = Math.max(minFloorRms, Math.min(0.075, maxRms * peakRatio));
+  let lastVoiced = -1;
+  for (let i = rmsList.length - 1; i >= 0; i--) {
+    if (rmsList[i] >= cutoffRms) {
+      lastVoiced = i;
+      break;
+    }
+  }
+  if (lastVoiced < 0) {
+    return capped.slice(0, Math.min(capped.length, 15));
+  }
+  const endIdx = Math.min(capped.length, lastVoiced + 1 + keepTailChunks);
+  return capped.slice(0, Math.max(Math.min(capped.length, 4), endIdx));
 }
 
 // 1600 samples @ 16kHz (3200 zero bytes) = exact 100ms frame of pure digital silence
@@ -628,6 +689,7 @@ export class GeminiLiveVoicePipeline {
     this.onSessionControl = callbacks.onSessionControl || (() => {});
     this.onSubmitVoiceFeedback =
       callbacks.onSubmitVoiceFeedback || (async () => ({ ok: false, error: 'Feedback callback not configured' }));
+    this.onVoiceFeedbackDraft = callbacks.onVoiceFeedbackDraft || (() => {});
     this.onAudioLevel = callbacks.onAudioLevel || (() => {});
     this.onAudioHardwareUpdate = callbacks.onAudioHardwareUpdate || (() => {});
     this.onError = callbacks.onError || (() => {});
@@ -1374,15 +1436,15 @@ export class GeminiLiveVoicePipeline {
 
     this.micSourceNode = this.audioCtx.createMediaStreamSource(this.micStream);
     if (this.audioRoutingMode === 'car_a2dp' && typeof this.audioCtx.createBiquadFilter === 'function') {
-      // Gentle 90Hz high-pass filter + 1.6x clean linear gain keeps cabin speech clear without WebRTC AGC/SCO!
+      // Gentle 120Hz high-pass filter + 1.25x linear gain strips tire/cabin rumble without WebRTC AGC/SCO!
       const hp = this.audioCtx.createBiquadFilter();
       hp.type = 'highpass';
-      hp.frequency.value = 90;
+      hp.frequency.value = 120;
       hp.Q.value = 0.707;
       this.micSourceNode.connect(hp);
       if (typeof this.audioCtx.createGain === 'function') {
         const mg = this.audioCtx.createGain();
-        mg.gain.value = 1.6;
+        mg.gain.value = 1.25;
         hp.connect(mg);
         mg.connect(this.workletNode);
         this.micGainNode = mg;
@@ -1404,7 +1466,7 @@ export class GeminiLiveVoicePipeline {
         label: trackLabel,
         isBluetooth: Boolean(this.activeMicInfo.isBluetooth),
         routingMode: this.audioRoutingMode,
-        highpassHz: this.micHighpassNode ? 90 : null,
+        highpassHz: this.micHighpassNode ? 120 : null,
         linearGain: this.micGainNode ? this.micGainNode.gain.value : null,
         preferredMicDeviceId:
           this.preferredMicDeviceId === 'auto'
@@ -1703,16 +1765,20 @@ export class GeminiLiveVoicePipeline {
         const updatedNoise =
           rawRms < this.noiseFloor
             ? 0.85 * this.noiseFloor + 0.15 * rawRms
-            : 0.97 * this.noiseFloor + 0.03 * rawRms;
-        this.noiseFloor = Math.max(0.0002, Math.min(0.025, updatedNoise));
+            : 0.96 * this.noiseFloor + 0.04 * rawRms;
+        const maxNoiseCap = this.audioRoutingMode === 'car_a2dp' ? 0.040 : 0.025;
+        this.noiseFloor = Math.max(0.0002, Math.min(maxNoiseCap, updatedNoise));
       }
       return;
     }
 
-    const speechContinueThreshold = Math.max(
-      0.010,
-      Math.min(0.038, Math.max(this.noiseFloor * 2.4, this.turnPeakSpeechRms * 0.14))
-    );
+    // In `car_a2dp` (`NS=false`), continuous highway tire/cabin rumble sits around ~0.015–0.032 RMS
+    // while human speech peaks at ~0.12–0.45 RMS. Keep a firm margin above ambient noise & relative
+    // to true speech peak so end-of-speech ALWAYS triggers reliably without needing manual Done!
+    const isCarA2dp = this.audioRoutingMode === 'car_a2dp';
+    const speechContinueThreshold = isCarA2dp
+      ? Math.max(0.022, Math.min(0.072, Math.max(this.noiseFloor * 2.5, this.turnPeakSpeechRms * 0.24)))
+      : Math.max(0.012, Math.min(0.042, Math.max(this.noiseFloor * 2.4, this.turnPeakSpeechRms * 0.16)));
     const silenceBeforeFrame = now - this.lastVoiceActivityTime;
 
     let isVoicedSpeech = false;
@@ -1741,8 +1807,17 @@ export class GeminiLiveVoicePipeline {
       this.resumeSpeechFrames = 0;
       this.lastVoiceActivityTime = now;
       this.turnVoicedMs += 100;
-      this.turnPeakSpeechRms = Math.min(0.4, Math.max(this.turnPeakSpeechRms * 0.98, rawRms));
+      // Preserve true speech peak (gentle decay only) so ambient noise can never pull the threshold down
+      this.turnPeakSpeechRms = Math.min(0.45, Math.max(this.turnPeakSpeechRms * 0.996, rawRms));
       this._recordAndSendAudioChunk(pcm16Base64);
+
+      if (
+        (this.feedbackMode === 'confirming' && this.currentTurnPcmChunks.length >= 65) ||
+        (this.feedbackMode === 'dictating' && this.currentTurnPcmChunks.length >= 380)
+      ) {
+        this.commitUserSpeechTurn(`feedback_max_duration_${this.feedbackMode}`);
+        return;
+      }
 
       if (this.lastCountdownText !== '') {
         this.lastCountdownText = '';
@@ -1758,10 +1833,17 @@ export class GeminiLiveVoicePipeline {
       return;
     }
 
+    // Gently track rising/falling cabin road noise during pauses so VAD stays calibrated at highway speeds
+    if (rawRms < speechContinueThreshold * 0.85) {
+      const maxNoiseCap = isCarA2dp ? 0.040 : 0.025;
+      const pauseNoise = 0.94 * this.noiseFloor + 0.06 * rawRms;
+      this.noiseFloor = Math.max(0.0002, Math.min(maxNoiseCap, pauseNoise));
+    }
+
     const silenceElapsed = now - this.lastVoiceActivityTime;
     const { thresholdMs, reason } = this.feedbackMode
       ? {
-          thresholdMs: this.feedbackMode === 'confirming' ? 1250 : 2200,
+          thresholdMs: this.feedbackMode === 'confirming' ? 1150 : 1950,
           reason:
             this.feedbackMode === 'confirming' ? 'feedback_confirm' : 'feedback_dictation'
         }
@@ -3644,9 +3726,14 @@ export class GeminiLiveVoicePipeline {
     this.currentTurnUserTranscript = '';
     this.currentTurnInterimUserTranscript = '';
     this.lastCountdownText = '';
-    // 350ms post-playback decay in `car_a2dp` ensures car cabin speaker reverb dies out cleanly
-    // before opening the phone mic (zero echo without triggering Android VOICE_COMMUNICATION!)
-    const cooldownMs = this.audioRoutingMode === 'car_a2dp' ? 350 : 280;
+    // Bluetooth A2DP to car head units has ~450–850ms of wireless codec + DSP playback latency
+    // AFTER WebAudio's local buffer ends. Holding the mic gated for ~1050ms (+ outputLatency)
+    // in `car_a2dp` (`AEC=false`) completely eliminates self-echo ("去呢?" / "中文" / "Sim.")!
+    const reportedOutputMs =
+      this.audioCtx && Number.isFinite(this.audioCtx.outputLatency) && this.audioCtx.outputLatency > 0
+        ? Math.min(250, Math.round(this.audioCtx.outputLatency * 1000))
+        : 0;
+    const cooldownMs = this.audioRoutingMode === 'car_a2dp' ? 1050 + reportedOutputMs : 320;
     this.postPlaybackCooldownUntil = skipCooldown ? 0 : performance.now() + cooldownMs;
 
     this._emitState('listening', customLabel || this._defaultListeningLabel());
@@ -3726,13 +3813,31 @@ export class GeminiLiveVoicePipeline {
 
     if (!this.tutorTurnActive) {
       if (this.listeningForUser) {
-        // Server-side automatic VAD committed the user's turn
+        const liveUserText = this._getCombinedLiveUserTranscript();
+        // Server-side automatic VAD committed the user's turn — check for `"send feedback"` FIRST
+        // so we jump straight into voice feedback without waiting for a tutor reply!
+        if (!this.feedbackMode && !this.wordTerminalActionLocked) {
+          const svFbTrigger = detectVoiceFeedbackTrigger(liveUserText);
+          if (svFbTrigger.matched) {
+            if (this.currentTurnUserTranscript.trim()) {
+              this.onTranscript('discard_last_user', '');
+            }
+            this.currentTurnUserTranscript = '';
+            this.currentTurnInterimUserTranscript = '';
+            this.listeningForUser = false;
+            this.userSpokeInTurn = false;
+            this.hasUnflushedAudio = false;
+            debugLogger.finalizeStreamingEntries('input_transcript');
+            this.startVoiceFeedbackFlow(svFbTrigger.inlineFeedback, 'server_vad_commit');
+            return true;
+          }
+        }
         this.isPhase1InitialTurn = false;
         this.silentTurnRetries = 0;
         debugLogger.finalizeStreamingEntries('input_transcript');
         this.turnCommitPerfMs = performance.now();
         debugLogger.log('info', 'server_vad_turn_committed', 'Server VAD detected end of user speech', {
-          userTranscript: this._getCombinedLiveUserTranscript()
+          userTranscript: liveUserText
         });
       }
       this._commitPendingUserTranscriptToTurns();
@@ -3740,6 +3845,7 @@ export class GeminiLiveVoicePipeline {
       this.listeningForUser = false;
       this.hasUnflushedAudio = false;
     }
+    return false;
   }
 
   _speakBrowserFallbackIfAvailable(text, onDone, options = {}) {
@@ -3897,7 +4003,7 @@ export class GeminiLiveVoicePipeline {
       }
 
       if (sc.outputTranscription && sc.outputTranscription.text) {
-        this._markTutorTurnStartedFromServer();
+        if (this._markTutorTurnStartedFromServer()) return;
         const spokenText = sc.outputTranscription.text;
         this.currentTurnTutorTranscript += spokenText;
         debugLogger.appendStream('info', 'output_transcript', spokenText);
@@ -3905,7 +4011,7 @@ export class GeminiLiveVoicePipeline {
       }
 
       if (sc.modelTurn && Array.isArray(sc.modelTurn.parts)) {
-        this._markTutorTurnStartedFromServer();
+        if (this._markTutorTurnStartedFromServer()) return;
 
         for (const part of sc.modelTurn.parts) {
           if (part.thought || (typeof part.text === 'string' && part.text.trim())) {
@@ -4210,19 +4316,35 @@ export class GeminiLiveVoicePipeline {
       return { ok: false, error: 'rest_asr_unavailable' };
     }
 
-    const wavBase64 = encodePcm16ChunksToWavBase64(pcmChunks, 16000);
+    const trimmedChunks = trimTrailingSilencePcmChunks(pcmChunks, {
+      minFloorRms: this.audioRoutingMode === 'car_a2dp' ? 0.022 : 0.014,
+      peakRatio: 0.18,
+      keepTailChunks: 3,
+      maxChunks: mode === 'confirming' ? 65 : 380
+    });
+    const wavBase64 = encodePcm16ChunksToWavBase64(trimmedChunks, 16000);
     if (!wavBase64) {
       return { ok: false, error: 'empty_wav' };
     }
 
     const startMs = performance.now();
-    const models = ['models/gemini-2.5-flash', 'models/gemini-flash-lite-latest'];
+    const models =
+      mode === 'confirming'
+        ? ['models/gemini-flash-lite-latest', 'models/gemini-2.5-flash']
+        : ['models/gemini-2.5-flash', 'models/gemini-flash-lite-latest'];
     const promptText =
       mode === 'confirming'
         ? "Transcribe the speaker's short confirmation reply verbatim (for example: yes, confirm, send it, redo, try again, cancel, no, don't send, or Mandarin equivalents like 確定, 取消, 重錄). Return ONLY what they said. If the audio is only road noise or silence with no intelligible speech, return exactly NONE."
         : "Transcribe the driver's spoken app feedback verbatim. It is primarily English and may mention Taiwanese Mandarin words or technical terms like Antigravity, FSRS, Bluetooth, A2DP, or Gboard. Return ONLY the clean spoken feedback text with natural punctuation. If the audio is only road noise, breathing, or silence with no intelligible speech, return exactly NONE.";
 
-    const timeoutMs = mode === 'confirming' ? 5000 : 8500;
+    const net = getNetworkSnapshot();
+    const isSlowNet =
+      (typeof net?.rttMs === 'number' && net.rttMs >= 150) ||
+      net?.eff === '3g' ||
+      net?.eff === '2g' ||
+      net?.eff === 'slow-2g';
+    const timeoutMs =
+      mode === 'confirming' ? (isSlowNet ? 12000 : 9000) : isSlowNet ? 18000 : 14000;
     let lastErr = 'voice_feedback_asr_failed';
     for (const modelName of models) {
       const ctrl = new AbortController();
@@ -4276,7 +4398,9 @@ export class GeminiLiveVoicePipeline {
             transcript: '',
             model: modelName.replace(/^models\//, ''),
             elapsedMs,
-            wavKB
+            wavKB,
+            trimmedChunks: trimmedChunks.length,
+            rawChunks: pcmChunks.length
           };
         }
         return {
@@ -4284,7 +4408,9 @@ export class GeminiLiveVoicePipeline {
           transcript: rawText,
           model: modelName.replace(/^models\//, ''),
           elapsedMs,
-          wavKB
+          wavKB,
+          trimmedChunks: trimmedChunks.length,
+          rawChunks: pcmChunks.length
         };
       } catch (err) {
         lastErr = err?.message || String(err);
@@ -4297,7 +4423,9 @@ export class GeminiLiveVoicePipeline {
       ok: false,
       error: lastErr,
       elapsedMs: Math.round(performance.now() - startMs),
-      wavKB: Number(((wavBase64.length * 0.75) / 1024).toFixed(1))
+      wavKB: Number(((wavBase64.length * 0.75) / 1024).toFixed(1)),
+      trimmedChunks: trimmedChunks.length,
+      rawChunks: pcmChunks.length
     };
   }
 
@@ -4411,7 +4539,8 @@ export class GeminiLiveVoicePipeline {
 
     this.playChime('ack');
     this._beginListeningTurn('Speak your feedback (or say Cancel)...', false);
-    this.postPlaybackCooldownUntil = performance.now() + 420;
+    this.postPlaybackCooldownUntil =
+      performance.now() + (this.audioRoutingMode === 'car_a2dp' ? 950 : 420);
     this._armFeedbackIdleTimer(token, 'dictating');
   }
 
@@ -4419,6 +4548,9 @@ export class GeminiLiveVoicePipeline {
     if (!this.isActive || this.feedbackFlowToken !== token) return;
     this.feedbackMode = 'confirming';
     this.feedbackDraftText = String(draftText || '').trim();
+    if (this.feedbackDraftText) {
+      this.onVoiceFeedbackDraft(this.feedbackDraftText);
+    }
 
     this._emitState('speaking', 'Confirming feedback — listen...');
     if (!customPromptText) {
@@ -4442,7 +4574,8 @@ export class GeminiLiveVoicePipeline {
 
     this.playChime('ack');
     this._beginListeningTurn('Confirm feedback: Say Yes, Redo, or Cancel', false);
-    this.postPlaybackCooldownUntil = performance.now() + 420;
+    this.postPlaybackCooldownUntil =
+      performance.now() + (this.audioRoutingMode === 'car_a2dp' ? 950 : 420);
     this._armFeedbackIdleTimer(token, 'confirming');
   }
 
@@ -4498,8 +4631,29 @@ export class GeminiLiveVoicePipeline {
       debugLogger.log('warn', 'voice_feedback_asr_error', `Voice feedback transcription failed: ${asr.error}`, {
         mode,
         reason,
-        elapsedMs: asr.elapsedMs
+        elapsedMs: asr.elapsedMs,
+        wavKB: asr.wavKB,
+        trimmedChunks: asr.trimmedChunks,
+        rawChunks: asr.rawChunks
       });
+      if (mode === 'confirming' && this.feedbackDraftText) {
+        this.onVoiceFeedbackDraft(this.feedbackDraftText);
+        this.feedbackConfirmRetries += 1;
+        if (this.feedbackConfirmRetries <= 1) {
+          this._promptVoiceFeedbackConfirmation(
+            token,
+            this.feedbackDraftText,
+            'Network hiccup checking your reply. Say confirm or yes to send your feedback, or cancel to discard.'
+          );
+          return;
+        }
+        this._finishAndResumeLessonAfterVoiceFeedback(
+          token,
+          'Network is still busy, so I saved your draft in the Feedback drawer. Returning to your lesson.',
+          'skip'
+        );
+        return;
+      }
       this._finishAndResumeLessonAfterVoiceFeedback(
         token,
         'Could not transcribe right now due to network. Returning to your lesson.',
@@ -4513,7 +4667,15 @@ export class GeminiLiveVoicePipeline {
       'info',
       mode === 'confirming' ? 'voice_feedback_confirm_heard' : 'voice_feedback_dictation_heard',
       `Voice feedback (${mode}) transcribed in ${asr.elapsedMs}ms: ${spoken || '[empty]'}`,
-      { mode, model: asr.model, elapsedMs: asr.elapsedMs, wavKB: asr.wavKB, chars: spoken.length }
+      {
+        mode,
+        model: asr.model,
+        elapsedMs: asr.elapsedMs,
+        wavKB: asr.wavKB,
+        trimmedChunks: asr.trimmedChunks,
+        rawChunks: asr.rawChunks,
+        chars: spoken.length
+      }
     );
 
     if (mode === 'dictating') {
@@ -4575,17 +4737,25 @@ export class GeminiLiveVoicePipeline {
         });
         if (!this.isActive || this.feedbackFlowToken !== token) return;
         if (res && res.ok) {
-          this.onTranscript('tutor', `[Feedback Sent] "${this.feedbackDraftText}"`);
+          this.onVoiceFeedbackDraft('');
+          this.onTranscript(
+            'tutor',
+            res.queuedOffline
+              ? `[Feedback Queued Offline] "${this.feedbackDraftText}"`
+              : `[Feedback Sent] "${this.feedbackDraftText}"`
+          );
           this.onTranscript('turn_end', '');
           this._finishAndResumeLessonAfterVoiceFeedback(
             token,
-            'Feedback sent to Antigravity. Returning to your lesson.',
+            res.queuedOffline
+              ? 'Saved your feedback offline. It will send automatically when signal returns. Returning to your lesson.'
+              : 'Feedback sent to Antigravity. Returning to your lesson.',
             'complete'
           );
         } else {
           this._finishAndResumeLessonAfterVoiceFeedback(
             token,
-            'Could not send feedback right now. Returning to your lesson.',
+            'Could not send feedback right now, saved your draft in the Feedback drawer. Returning to your lesson.',
             'skip'
           );
         }
@@ -4593,7 +4763,7 @@ export class GeminiLiveVoicePipeline {
         debugLogger.log('error', 'voice_feedback_submit_error', err.message || String(err));
         this._finishAndResumeLessonAfterVoiceFeedback(
           token,
-          'Could not send feedback right now. Returning to your lesson.',
+          'Could not send feedback right now, saved your draft in the Feedback drawer. Returning to your lesson.',
           'skip'
         );
       }
@@ -4612,6 +4782,7 @@ export class GeminiLiveVoicePipeline {
     }
 
     if (decision === 'cancel') {
+      this.onVoiceFeedbackDraft('');
       debugLogger.log('info', 'voice_feedback_cancelled', 'User discarded voice feedback at confirmation step');
       this._finishAndResumeLessonAfterVoiceFeedback(
         token,
