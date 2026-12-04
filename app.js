@@ -14,12 +14,12 @@
  */
 
 import { computeDeterministicScore, computeFsrsV5, scoreLabel } from './fsrs.js';
-import { APP_VERSION, debugLogger } from './debug-logger.js?v=32';
+import { APP_VERSION, debugLogger } from './debug-logger.js?v=33';
 import {
   ENABLE_USER_ASK_BACK_FLOW,
   GeminiLiveVoicePipeline
-} from './live-audio.js?v=32';
-import { numberedPinyinToToneMarks } from './pinyin-utils.js?v=32';
+} from './live-audio.js?v=33';
+import { numberedPinyinToToneMarks } from './pinyin-utils.js?v=33';
 import { SAMPLE_TAIWAN_BATCH } from './sample-vocab.js';
 
 function escapeRegExp(str = '') {
@@ -581,6 +581,7 @@ export class MandarinTutorApp {
       onPhaseHint: (phase) => this.setPhaseIndicator(phase),
       onCompleteWord: (completionPayload) => this.handleWordCompleted(completionPayload),
       onSessionControl: (cmd) => this.handleVoiceControlCommand(cmd),
+      onSubmitVoiceFeedback: (payload) => this.handleVoiceFeedbackSubmit(payload),
       onAudioLevel: (lvl) => this.updateAudioMeter(lvl),
       onAudioHardwareUpdate: (micInfo, inputs) => this.handleAudioHardwareUpdate(micInfo, inputs),
       onError: (err) => {
@@ -2344,7 +2345,7 @@ ${prevBlock}
     }
 
     const latest = this.transcriptHistory[this.transcriptHistory.length - 1];
-    if (role === 'tutor' && latest) {
+    if (role === 'tutor' && latest && !String(latest.text || '').startsWith('[Feedback')) {
       const isRetryPrompt =
         /再說一次|再完整說一次|重新說一次|再唸一次|整句話|整句說|整句回答|把你的回答|完整的句子|翻成中文/.test(
           latest.text
@@ -3269,6 +3270,111 @@ ${prevBlock}
     }
   }
 
+  async enqueueFeedbackItem(feedbackText, { attachLogs = true, source = 'ui_drawer' } = {}) {
+    const cleanText = String(feedbackText || '').trim();
+    if (!cleanText) {
+      throw new Error('Feedback text is empty.');
+    }
+
+    const gasUrl = (localStorage.getItem(STORAGE_KEYS.GAS_URL) || '').trim();
+    const secret = (localStorage.getItem(STORAGE_KEYS.SECRET) || '').trim();
+    if (!gasUrl || !secret) {
+      throw new Error('Google Sheet Web App URL & Secret are not configured in Settings.');
+    }
+
+    const id = `fb_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const createdAt = new Date().toISOString();
+    const curWord = this.batch[this.currentIndex];
+    const contextObj = {
+      appVersion: APP_VERSION,
+      source,
+      studyMode: this.getStudyMode(),
+      audioRoutingMode: this.pipeline ? this.pipeline.audioRoutingMode : 'unknown',
+      screenBehavior: this.getScreenBehavior(),
+      sessionActive: Boolean(this.sessionActive),
+      currentWord: curWord ? curWord.traditional : null
+    };
+    const logsText = attachLogs ? debugLogger.formatForGemini(110, 16500) : '';
+
+    let storageTarget = 'Feedback';
+    try {
+      await this.callBackend(
+        'submit_feedback',
+        {
+          id,
+          created_at: createdAt,
+          app_version: APP_VERSION,
+          feedback: cleanText,
+          context: contextObj,
+          logs: logsText
+        },
+        { silentUnknownAction: true }
+      );
+    } catch (errPrimary) {
+      const msg = String(errPrimary && errPrimary.message ? errPrimary.message : errPrimary);
+      // Zero-redeploy fallback: if the deployed Apps Script doesn't have `submit_feedback` yet,
+      // store the feedback payload via the existing `update_settings` RPC under `FEEDBACK_<id>`
+      // (Antigravity reads BOTH `Feedback` tab and `Settings` `FEEDBACK_*` keys!).
+      if (/unknown action/i.test(msg)) {
+        storageTarget = 'Settings (auto-fallback)';
+        const fallbackPayload = JSON.stringify({
+          id,
+          created_at: createdAt,
+          status: 'pending',
+          app_version: APP_VERSION,
+          feedback: cleanText.slice(0, 8000),
+          context: contextObj,
+          logs: logsText.slice(0, 34000)
+        });
+        await this.callBackend('update_settings', {
+          settings: {
+            [`FEEDBACK_${id}`]: fallbackPayload
+          }
+        });
+      } else {
+        throw errPrimary;
+      }
+    }
+
+    const newItem = {
+      id,
+      created_at: createdAt,
+      status: 'pending',
+      app_version: APP_VERSION,
+      feedback: cleanText,
+      has_logs: attachLogs,
+      agent_notes: ''
+    };
+    const updatedHistory = [newItem, ...this._readLocalFeedbackHistory().filter((i) => i.id !== id)];
+    this._saveLocalFeedbackHistory(updatedHistory);
+    this.renderFeedbackHistory(updatedHistory);
+
+    debugLogger.log('info', 'feedback_submitted', `Queued feedback for Antigravity (${storageTarget})`, {
+      id,
+      source,
+      storageTarget,
+      hasLogs: attachLogs,
+      chars: cleanText.length
+    });
+
+    return { ok: true, id, storageTarget };
+  }
+
+  async handleVoiceFeedbackSubmit({ feedback = '', source = 'voice_command' } = {}) {
+    try {
+      const res = await this.enqueueFeedbackItem(feedback, {
+        attachLogs: true,
+        source
+      });
+      this.showToast('Voice feedback queued for Antigravity!', 'success');
+      return res;
+    } catch (err) {
+      debugLogger.log('error', 'voice_feedback_enqueue_failed', err.message || String(err));
+      this.showToast(err.message || 'Could not queue voice feedback.', 'error');
+      return { ok: false, error: err.message || String(err) };
+    }
+  }
+
   async submitFeedbackToAntigravity() {
     this._stopFeedbackDictation();
     const feedbackText = this.els.textareaFeedback ? this.els.textareaFeedback.value.trim() : '';
@@ -3287,86 +3393,20 @@ ${prevBlock}
     const attachLogs = Boolean(
       !this.els.chkFeedbackAttachLogs || this.els.chkFeedbackAttachLogs.checked
     );
-    const id = `fb_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-    const createdAt = new Date().toISOString();
-    const curWord = this.batch[this.currentIndex];
-    const contextObj = {
-      appVersion: APP_VERSION,
-      studyMode: this.getStudyMode(),
-      audioRoutingMode: this.pipeline ? this.pipeline.audioRoutingMode : 'unknown',
-      screenBehavior: this.getScreenBehavior(),
-      sessionActive: Boolean(this.sessionActive),
-      currentWord: curWord ? curWord.traditional : null
-    };
-    const logsText = attachLogs ? debugLogger.formatForGemini(110, 16500) : '';
 
     if (this.els.btnSubmitFeedback) this.els.btnSubmitFeedback.disabled = true;
     if (this.els.feedbackSendStatus) this.els.feedbackSendStatus.textContent = 'Sending to Sheet...';
 
     try {
-      let storageTarget = 'Feedback';
-      try {
-        await this.callBackend(
-          'submit_feedback',
-          {
-            id,
-            created_at: createdAt,
-            app_version: APP_VERSION,
-            feedback: feedbackText,
-            context: contextObj,
-            logs: logsText
-          },
-          { silentUnknownAction: true }
-        );
-      } catch (errPrimary) {
-        const msg = String(errPrimary && errPrimary.message ? errPrimary.message : errPrimary);
-        // Zero-redeploy fallback: if the deployed Apps Script doesn't have `submit_feedback` yet,
-        // store the feedback payload via the existing `update_settings` RPC under `FEEDBACK_<id>`
-        // (Antigravity reads BOTH `Feedback` tab and `Settings` `FEEDBACK_*` keys!).
-        if (/unknown action/i.test(msg)) {
-          storageTarget = 'Settings (auto-fallback)';
-          const fallbackPayload = JSON.stringify({
-            id,
-            created_at: createdAt,
-            status: 'pending',
-            app_version: APP_VERSION,
-            feedback: feedbackText.slice(0, 8000),
-            context: contextObj,
-            logs: logsText.slice(0, 34000)
-          });
-          await this.callBackend('update_settings', {
-            settings: {
-              [`FEEDBACK_${id}`]: fallbackPayload
-            }
-          });
-        } else {
-          throw errPrimary;
-        }
-      }
-
-      const newItem = {
-        id,
-        created_at: createdAt,
-        status: 'pending',
-        app_version: APP_VERSION,
-        feedback: feedbackText,
-        has_logs: attachLogs,
-        agent_notes: ''
-      };
-      const updatedHistory = [newItem, ...this._readLocalFeedbackHistory().filter((i) => i.id !== id)];
-      this._saveLocalFeedbackHistory(updatedHistory);
-      this.renderFeedbackHistory(updatedHistory);
+      await this.enqueueFeedbackItem(feedbackText, {
+        attachLogs,
+        source: 'ui_drawer'
+      });
 
       if (this.els.textareaFeedback) this.els.textareaFeedback.value = '';
       if (this.els.feedbackSendStatus) {
         this.els.feedbackSendStatus.textContent = 'Queued in your Google Sheet for Antigravity!';
       }
-      debugLogger.log('info', 'feedback_submitted', `Queued feedback for Antigravity (${storageTarget})`, {
-        id,
-        storageTarget,
-        hasLogs: attachLogs,
-        chars: feedbackText.length
-      });
       this.showToast('Feedback queued for Antigravity!', 'success');
     } catch (err) {
       if (this.els.feedbackSendStatus) {

@@ -20,8 +20,8 @@
  *    Back (repeat last prompt) & Forward (skip word) controls and screen-off background operation.
  */
 
-import { debugLogger, getNetworkSnapshot } from './debug-logger.js?v=32';
-import { numberedPinyinToToneMarks } from './pinyin-utils.js?v=32';
+import { debugLogger, getNetworkSnapshot } from './debug-logger.js?v=33';
+import { numberedPinyinToToneMarks } from './pinyin-utils.js?v=33';
 
 const LIVE_WS_ENDPOINT =
   'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent';
@@ -169,6 +169,9 @@ export function detectSpokenTerminalCue(spokenText = '') {
   const clean = String(spokenText || '').replace(/\s+/g, '');
   if (!clean) return null;
 
+  if (/開始錄製意見回饋|錄製意見回饋|進入意見回饋/.test(clean)) {
+    return { type: 'control', action: 'voice_feedback' };
+  }
   if (/已標記問題卡片|標記問題卡片|標記這題|標記這張卡片/.test(clean)) {
     return { type: 'control', action: 'flag_bad_card' };
   }
@@ -185,6 +188,92 @@ export function detectSpokenTerminalCue(spokenText = '') {
     return { type: 'complete_word' };
   }
   return null;
+}
+
+/**
+ * Detects hands-free `"send feedback"` / `"submit feedback"` / `"傳送回饋"` voice commands
+ * during tutoring, optionally extracting any inline feedback spoken in the same breath.
+ */
+export function detectVoiceFeedbackTrigger(text = '') {
+  const raw = String(text || '').trim();
+  if (!raw) return { matched: false, inlineFeedback: '' };
+
+  const enMatch = raw.match(
+    /(?:^|[\s,.;:!?，。！？])((?:send|sent|submit|leave|give|record)\s+(?:some\s+|app\s+|new\s+|my\s+)?feed\s?back|feed\s?back\s+(?:for|to)\s+anti[\s-]?gravity)(?:[\s,.;:!?，。！？-]*)(.*)$/i
+  );
+  const zhMatch = !enMatch
+    ? raw.match(
+        /(傳送回饋|送出回饋|寄送回饋|發送回饋|我要回饋|錄製回饋|意見回饋)(?:[\s,.;:!?，。！？：]*)(.*)$/
+      )
+    : null;
+
+  const m = enMatch || zhMatch;
+  if (!m) return { matched: false, inlineFeedback: '' };
+
+  // Avoid false triggers when a longer Mandarin translation happens to mention unrelated words before the match
+  const prefix = raw.slice(0, m.index || 0).trim();
+  const prefixWords = prefix ? prefix.split(/\s+/).filter(Boolean) : [];
+  const prefixHanzi = (prefix.match(/[\u4e00-\u9fff]/g) || []).length;
+  if (prefixWords.length > 5 || prefixHanzi > 6) {
+    return { matched: false, inlineFeedback: '' };
+  }
+
+  let tail = String(m[2] || '').trim();
+  tail = tail
+    .replace(/^(?:to\s+anti[\s-]?gravity|for\s+anti[\s-]?gravity)\b[\s,.:;-]*/i, '')
+    .replace(/^(?:please|now|saying|that|about|is|：|:|,|，|說|是|一下)\b[\s,.:;，：-]*/i, '')
+    .replace(/^[\s,.:;!?，。！？：-]+/, '')
+    .trim();
+
+  const tailWords = tail
+    .replace(/[^\p{L}\p{N}\s']/gu, ' ')
+    .split(/\s+/)
+    .filter(Boolean);
+  const tailHanzi = (tail.match(/[\u4e00-\u9fff]/g) || []).length;
+  const isSubstantiveInline =
+    tail.length >= 10 &&
+    (tailWords.length >= 3 || tailHanzi >= 5) &&
+    !/^(?:please|now|thanks|thank you|for the app|to the app)\.?$/i.test(tail);
+
+  return {
+    matched: true,
+    inlineFeedback: isSubstantiveInline ? tail : ''
+  };
+}
+
+/**
+ * Classifies the user's spoken reply during the second confirmation prompt before sending feedback.
+ * Safety-first ordering: checks `redo` and `cancel` (e.g. "don't send", "no, redo") BEFORE `confirm`.
+ */
+export function classifyVoiceFeedbackConfirmation(text = '') {
+  const raw = String(text || '').trim();
+  if (!raw) return 'unclear';
+
+  if (
+    /\b(redo|re-?record|try\s+again|start\s+over|change\s+it|edit|again|repeat\s+recording)\b|重錄|重新錄|再說一次|重新說/i.test(
+      raw
+    )
+  ) {
+    return 'redo';
+  }
+
+  if (
+    /\b(cancel|never\s?mind|discard|abort|forget\s+it|don'?t\s+send|do\s+not\s+send|not\s+send|nope|stop)\b|(?:^|[\s,.;!?])no\b|取消|不要送|不要傳|別送|不要|算了/i.test(
+      raw
+    )
+  ) {
+    return 'cancel';
+  }
+
+  if (
+    /\b(confirm|confirmed|yes|yeah|yep|yup|send(\s+it)?|submit(\s+it)?|ok|okay|sure|go\s+ahead|do\s+it|sounds\s+good|looks\s+good|that'?s\s+(?:right|good|correct)|correct|right|affirmative|ship\s+it)\b|確定|確認|送出|傳送|對|沒錯|好(?:的|呀|啊)?/i.test(
+      raw
+    )
+  ) {
+    return 'confirm';
+  }
+
+  return 'unclear';
 }
 
 /**
@@ -526,7 +615,8 @@ ${enableAskBack ? askBackFlowPhases : answerOnlyFlowPhases}
 - 學生說「跳過 / 下一題 / Skip / Next word」 -> 請直接說：**「好，我們跳過這題！」**
 - 學生說「這題怪怪的 / 標記問題卡片 / Flag card」 -> 請直接說：**「好，已標記問題卡片，我們跳過這題！」**
 - 學生說「暫停 / Pause」 -> 請直接說：**「好，我們先暫停練習。」**
-- 學生說「結束練習 / 停止 / End session」 -> 請直接說：**「好，今天的練習結束囉！」**${resumeSection}`;
+- 學生說「結束練習 / 停止 / End session」 -> 請直接說：**「好，今天的練習結束囉！」**
+- 學生說「Send feedback / Submit feedback / 傳送回饋 / 我要回饋」 -> 請立刻只說：**「好，開始錄製意見回饋。」**${resumeSection}`;
 }
 
 export class GeminiLiveVoicePipeline {
@@ -536,6 +626,8 @@ export class GeminiLiveVoicePipeline {
     this.onPhaseHint = callbacks.onPhaseHint || (() => {});
     this.onCompleteWord = callbacks.onCompleteWord || (() => {});
     this.onSessionControl = callbacks.onSessionControl || (() => {});
+    this.onSubmitVoiceFeedback =
+      callbacks.onSubmitVoiceFeedback || (async () => ({ ok: false, error: 'Feedback callback not configured' }));
     this.onAudioLevel = callbacks.onAudioLevel || (() => {});
     this.onAudioHardwareUpdate = callbacks.onAudioHardwareUpdate || (() => {});
     this.onError = callbacks.onError || (() => {});
@@ -553,6 +645,13 @@ export class GeminiLiveVoicePipeline {
     this.screenOffProbeTimer = null;
     this.phase1KickoffTimer = null;
     this.phase1KickoffRetries = 0;
+    this.feedbackMode = null; // null | 'dictating' | 'confirming' | 'submitting'
+    this.feedbackDraftText = '';
+    this.feedbackFlowToken = 0;
+    this.feedbackSpeaking = false;
+    this.feedbackIdleTimer = null;
+    this.feedbackEmptyRetries = 0;
+    this.feedbackConfirmRetries = 0;
     this.micReacquirePendingOnVisible = false;
     this.mediaAnchorAudio = null;
     this.mediaAnchorBlobUrl = null;
@@ -1497,6 +1596,7 @@ export class GeminiLiveVoicePipeline {
       this.wordTerminalActionLocked ||
       this.pendingActionAfterPlayback ||
       this.tutorTurnActive ||
+      this.feedbackSpeaking ||
       this.isTutorPlayingAudio() ||
       now < this.postPlaybackCooldownUntil ||
       !this.listeningForUser
@@ -1534,8 +1634,16 @@ export class GeminiLiveVoicePipeline {
       if (rawRms >= speechStartThreshold) {
         this.consecutiveSpeechFrames += 1;
         const requiredFrames =
-          rawRms >= Math.max(0.036, speechStartThreshold * 1.4) ? 2 : 3;
+          this.feedbackMode === 'confirming'
+            ? 2
+            : rawRms >= Math.max(0.036, speechStartThreshold * 1.4)
+            ? 2
+            : 3;
         if (this.consecutiveSpeechFrames >= requiredFrames) {
+          if (this.feedbackIdleTimer) {
+            clearTimeout(this.feedbackIdleTimer);
+            this.feedbackIdleTimer = null;
+          }
           const quietLeadFrames = Math.max(
             0,
             this.idlePreRollBuffer.length - this.consecutiveSpeechFrames
@@ -1564,13 +1672,31 @@ export class GeminiLiveVoicePipeline {
           this.lastVoiceActivityTime = now;
           this.lastCountdownText = '';
           const wsOpenNow = Boolean(this.ws && this.ws.readyState === WebSocket.OPEN);
-          debugLogger.log('info', 'user_speech_start', 'User started speaking Mandarin', {
-            rawRms: Number(rawRms.toFixed(4)),
-            threshold: Number(speechStartThreshold.toFixed(4)),
-            ...(padQuietFrames > 0 ? { padQuietFrames } : {}),
-            ...(!wsOpenNow ? { wsOpen: false } : !this.wsSetupCompleted ? { wsSetup: false } : {})
-          });
-          this._emitState('listening', 'Hearing your Mandarin...');
+          const hearingLabel =
+            this.feedbackMode === 'confirming'
+              ? 'Hearing your confirmation...'
+              : this.feedbackMode === 'dictating'
+              ? 'Recording your feedback...'
+              : 'Hearing your Mandarin...';
+          debugLogger.log(
+            'info',
+            this.feedbackMode ? 'voice_feedback_speech_start' : 'user_speech_start',
+            this.feedbackMode
+              ? `User started speaking (${this.feedbackMode})`
+              : 'User started speaking Mandarin',
+            {
+              rawRms: Number(rawRms.toFixed(4)),
+              threshold: Number(speechStartThreshold.toFixed(4)),
+              ...(this.feedbackMode ? { feedbackMode: this.feedbackMode } : {}),
+              ...(padQuietFrames > 0 ? { padQuietFrames } : {}),
+              ...(!this.feedbackMode && !wsOpenNow
+                ? { wsOpen: false }
+                : !this.feedbackMode && !this.wsSetupCompleted
+                ? { wsSetup: false }
+                : {})
+            }
+          );
+          this._emitState('listening', hearingLabel);
         }
       } else {
         this.consecutiveSpeechFrames = 0;
@@ -1620,24 +1746,42 @@ export class GeminiLiveVoicePipeline {
 
       if (this.lastCountdownText !== '') {
         this.lastCountdownText = '';
-        this._emitState('listening', 'Hearing your Mandarin...');
+        this._emitState(
+          'listening',
+          this.feedbackMode === 'confirming'
+            ? 'Hearing your confirmation...'
+            : this.feedbackMode === 'dictating'
+            ? 'Recording your feedback...'
+            : 'Hearing your Mandarin...'
+        );
       }
       return;
     }
 
     const silenceElapsed = now - this.lastVoiceActivityTime;
-    const { thresholdMs, reason } = this._getCurrentDynamicSilenceTarget();
+    const { thresholdMs, reason } = this.feedbackMode
+      ? {
+          thresholdMs: this.feedbackMode === 'confirming' ? 1250 : 2200,
+          reason:
+            this.feedbackMode === 'confirming' ? 'feedback_confirm' : 'feedback_dictation'
+        }
+      : this._getCurrentDynamicSilenceTarget();
 
     if (silenceElapsed >= thresholdMs) {
-      // Transient road-bump / breath / click guard: if a brief <=550ms non-speech sound triggered speech_start
-      // and produced zero interim/final ASR text across the full silence window, flush `audioStreamEnd` cleanly
-      // and reset in 0ms without locking out the mic or leaving an open server audio turn!
-      if (
-        !this._getCombinedLiveUserTranscript() &&
-        this.turnVoicedMs <= 550 &&
-        this.turnPeakSpeechRms < 0.095
-      ) {
-        this._flushAudioStreamEnd(this.ws);
+      // Transient road-bump / breath / click guard (bypassed during short `"yes"/"no"` confirmation!)
+      const isBriefNonSpeech =
+        this.feedbackMode === 'confirming'
+          ? false
+          : this.feedbackMode === 'dictating'
+          ? this.turnVoicedMs <= 300 && this.turnPeakSpeechRms < 0.06
+          : !this._getCombinedLiveUserTranscript() &&
+            this.turnVoicedMs <= 550 &&
+            this.turnPeakSpeechRms < 0.095;
+
+      if (isBriefNonSpeech) {
+        if (!this.feedbackMode) {
+          this._flushAudioStreamEnd(this.ws);
+        }
         debugLogger.log(
           'info',
           'transient_noise_ignored',
@@ -1659,7 +1803,12 @@ export class GeminiLiveVoicePipeline {
         this.currentTurnPcmChunks = [];
         this.unsentLivePcmQueue = [];
         this.lastCountdownText = '';
-        this._emitState('listening', this._defaultListeningLabel());
+        this._emitState(
+          'listening',
+          this.feedbackMode === 'dictating'
+            ? 'Speak your feedback (or say Cancel)...'
+            : this._defaultListeningLabel()
+        );
         return;
       }
 
@@ -1693,7 +1842,11 @@ export class GeminiLiveVoicePipeline {
     if (silenceElapsed >= 450) {
       const remainSec = Math.max(0.1, (thresholdMs - silenceElapsed) / 1000).toFixed(1);
       const statusMsg =
-        reason === 'awaiting_followup_question'
+        this.feedbackMode === 'confirming'
+          ? `Confirming in ${remainSec}s (or tap Done)`
+          : this.feedbackMode === 'dictating'
+          ? `Finishing feedback in ${remainSec}s (or tap Done)`
+          : reason === 'awaiting_followup_question'
           ? `Waiting ${remainSec}s for your question back (or tap Done)`
           : `Pause detected — sending in ${remainSec}s (or tap Done)`;
       if (statusMsg !== this.lastCountdownText) {
@@ -1727,9 +1880,15 @@ export class GeminiLiveVoicePipeline {
     if (!this.listeningForUser || this.wordTerminalActionLocked) {
       return;
     }
-    // Cap buffered utterance at 300 chunks (30 seconds of 16kHz PCM)
-    if (this.currentTurnPcmChunks.length < 300) {
+    // Cap buffered utterance at 450 chunks (45s) during feedback dictation, 300 chunks (30s) during normal tutoring
+    const maxChunks = this.feedbackMode === 'dictating' ? 450 : 300;
+    if (this.currentTurnPcmChunks.length < maxChunks) {
       this.currentTurnPcmChunks.push(pcm16Base64);
+    }
+
+    // In Voice Feedback mode, audio stays strictly local until transcribed by Gemini REST (zero Live WS traffic!)
+    if (this.feedbackMode) {
+      return;
     }
 
     if (this.ws && this.ws.readyState === WebSocket.OPEN && this.wsSetupCompleted) {
@@ -1931,6 +2090,49 @@ export class GeminiLiveVoicePipeline {
     const interimCount = this.turnInterimCount;
     const liveTranscriptSnapshot = this._getCombinedLiveUserTranscript();
     const micStats = this._buildTurnMicTelemetry();
+
+    if (this.feedbackMode === 'dictating' || this.feedbackMode === 'confirming') {
+      if (this.feedbackIdleTimer) {
+        clearTimeout(this.feedbackIdleTimer);
+        this.feedbackIdleTimer = null;
+      }
+      this.listeningForUser = false;
+      this.userSpokeInTurn = false;
+      this.consecutiveSpeechFrames = 0;
+      this.resumeSpeechFrames = 0;
+      this.silenceFramesSentInPause = 0;
+      this.idlePreRollBuffer = [];
+      this.pausePreRollBuffer = [];
+      this.currentTurnPcmChunks = [];
+      this.unsentLivePcmQueue = [];
+      this.lastCountdownText = '';
+      this._handleVoiceFeedbackTurnCommitted(recordedChunks, hadUserSpeech, reason);
+      return;
+    }
+
+    const fbTrigger = detectVoiceFeedbackTrigger(liveTranscriptSnapshot);
+    if (fbTrigger.matched) {
+      if (this.currentTurnUserTranscript.trim()) {
+        this.onTranscript('discard_last_user', '');
+      }
+      this.currentTurnUserTranscript = '';
+      this.currentTurnInterimUserTranscript = '';
+      this.listeningForUser = false;
+      this.userSpokeInTurn = false;
+      this.consecutiveSpeechFrames = 0;
+      this.resumeSpeechFrames = 0;
+      this.silenceFramesSentInPause = 0;
+      this.idlePreRollBuffer = [];
+      this.pausePreRollBuffer = [];
+      this.currentTurnPcmChunks = [];
+      this.unsentLivePcmQueue = [];
+      this.lastCommittedPcmChunks = null;
+      this.pendingCommittedReplayChunks = null;
+      this.lastCountdownText = '';
+      debugLogger.finalizeStreamingEntries('input_transcript');
+      this.startVoiceFeedbackFlow(fbTrigger.inlineFeedback, 'live_input_commit');
+      return;
+    }
 
     // Preserve clean 16kHz PCM snapshot in RAM so if cellular drops or the socket is half-open,
     // we can replay the driver's exact spoken sentence on a fresh socket automatically!
@@ -2298,6 +2500,23 @@ export class GeminiLiveVoicePipeline {
             this.consecutiveWedgedRefreshes = 0;
             this.utteranceReplayAttempts = 0;
             this.pendingCommittedReplayChunks = null;
+            const fbRestTrigger = detectVoiceFeedbackTrigger(restRes.transcript);
+            if (fbRestTrigger.matched) {
+              this.isReconnecting = false;
+              debugLogger.log(
+                'info',
+                'rest_asr_fallback_succeeded',
+                `REST WAV ASR recovered voice feedback trigger via ${restRes.model} in ${restRes.elapsedMs}ms: ${restRes.transcript}`,
+                {
+                  chunks: savedChunks.length,
+                  wavKB: restRes.wavKB,
+                  elapsedMs: restRes.elapsedMs,
+                  model: restRes.model
+                }
+              );
+              this.startVoiceFeedbackFlow(fbRestTrigger.inlineFeedback, 'rest_asr');
+              return null;
+            }
             this.wordTurns.push({ role: 'user', text: restRes.transcript });
             this.onTranscript('user', restRes.transcript);
             this.onTranscript('turn_end', '');
@@ -3435,6 +3654,29 @@ export class GeminiLiveVoicePipeline {
 
   _executeTerminalCue(cue, triggerSource = 'turn_complete') {
     if (this.wordTerminalActionLocked) return;
+
+    // Hands-free Voice Feedback cue (`「好，開始錄製意見回饋。」`):
+    // Do NOT lock/skip/score the current word! Strip the trigger turn cleanly and enter voice feedback mode.
+    if (cue && cue.action === 'voice_feedback') {
+      debugLogger.log(
+        'tool',
+        'spoken_cue_detected',
+        `Detected voice feedback spoken cue via ${triggerSource}; entering hands-free feedback mode`,
+        { cue, turnsCount: this.wordTurns.length }
+      );
+      this._pruneBlankTurns();
+      if (this.wordTurns.length > 0 && this.wordTurns[this.wordTurns.length - 1].role === 'tutor') {
+        this.wordTurns.pop();
+        this.onTranscript('discard_last_tutor', '');
+      }
+      if (this.wordTurns.length > 0 && this.wordTurns[this.wordTurns.length - 1].role === 'user') {
+        this.wordTurns.pop();
+        this.onTranscript('discard_last_user', '');
+      }
+      this.startVoiceFeedbackFlow('', 'tutor_spoken_cue');
+      return;
+    }
+
     this.wordTerminalActionLocked = true;
     this.intentionalClose = true;
     this.listeningForUser = false;
@@ -3500,20 +3742,50 @@ export class GeminiLiveVoicePipeline {
     }
   }
 
-  _speakBrowserFallbackIfAvailable(text, onDone) {
+  _speakBrowserFallbackIfAvailable(text, onDone, options = {}) {
+    let finished = false;
+    let safetyTimer = null;
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      if (safetyTimer) {
+        clearTimeout(safetyTimer);
+        safetyTimer = null;
+      }
+      onDone();
+    };
+
     if (typeof window !== 'undefined' && 'speechSynthesis' in window && text) {
       try {
-        window.speechSynthesis.cancel();
+        const synth = window.speechSynthesis;
+        const wasBusy = Boolean(synth.speaking || synth.pending);
+        if (wasBusy) {
+          synth.cancel();
+        }
         const utter = new SpeechSynthesisUtterance(text);
-        utter.lang = /[A-Za-z]{3,}/.test(text) ? 'en-US' : 'zh-TW';
-        utter.rate = 0.92;
-        utter.onend = () => onDone();
-        utter.onerror = () => onDone();
-        window.speechSynthesis.speak(utter);
+        utter.lang = options.lang || (/[A-Za-z]{3,}/.test(text) ? 'en-US' : 'zh-TW');
+        utter.rate = typeof options.rate === 'number' ? options.rate : 0.94;
+        utter.onend = finish;
+        utter.onerror = finish;
+        const maxMs = Math.max(4500, Math.min(28000, text.length * 105 + 3400));
+        safetyTimer = setTimeout(finish, maxMs);
+        const invokeSpeak = () => {
+          if (finished) return;
+          try {
+            synth.speak(utter);
+          } catch (_) {
+            finish();
+          }
+        };
+        if (wasBusy) {
+          setTimeout(invokeSpeak, 65);
+        } else {
+          invokeSpeak();
+        }
         return;
       } catch (_) {}
     }
-    onDone();
+    finish();
   }
 
   _handleServerMessage(msg) {
@@ -3593,6 +3865,33 @@ export class GeminiLiveVoicePipeline {
           this._appendLateUserTranscriptToTurns(text);
           if (hasNonSpace) {
             this.onTranscript('late_user_append', text);
+          }
+          if (!this.feedbackMode && !this.wordTerminalActionLocked) {
+            const latestUserTurn =
+              this.activeUserTurnIndex >= 0 && this.wordTurns[this.activeUserTurnIndex]?.role === 'user'
+                ? this.wordTurns[this.activeUserTurnIndex]
+                : this.wordTurns.length > 0 && this.wordTurns[this.wordTurns.length - 1]?.role === 'user'
+                ? this.wordTurns[this.wordTurns.length - 1]
+                : null;
+            const lateTrigger = latestUserTurn
+              ? detectVoiceFeedbackTrigger(latestUserTurn.text)
+              : { matched: false, inlineFeedback: '' };
+            if (lateTrigger.matched) {
+              const removeIdx = this.wordTurns.lastIndexOf(latestUserTurn);
+              if (removeIdx >= 0) {
+                this.wordTurns.splice(removeIdx, 1);
+                if (this.activeUserTurnIndex === removeIdx) {
+                  this.activeUserTurnIndex = -1;
+                }
+              }
+              if (this.currentTurnTutorTranscript.trim()) {
+                this.currentTurnTutorTranscript = '';
+                this.onTranscript('discard_last_tutor', '');
+              }
+              this.onTranscript('discard_last_user', '');
+              this.startVoiceFeedbackFlow(lateTrigger.inlineFeedback, 'late_input_transcript');
+              return;
+            }
           }
         }
       }
@@ -3850,6 +4149,537 @@ export class GeminiLiveVoicePipeline {
   }
 
   /**
+   * Cancels any active hands-free voice feedback dictation/confirmation flow cleanly.
+   */
+  _cancelVoiceFeedbackFlow() {
+    this.feedbackFlowToken += 1;
+    this.feedbackMode = null;
+    this.feedbackDraftText = '';
+    this.feedbackSpeaking = false;
+    this.feedbackEmptyRetries = 0;
+    this.feedbackConfirmRetries = 0;
+    if (this.feedbackIdleTimer) {
+      clearTimeout(this.feedbackIdleTimer);
+      this.feedbackIdleTimer = null;
+    }
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      try {
+        if (window.speechSynthesis.speaking || window.speechSynthesis.pending) {
+          window.speechSynthesis.cancel();
+        }
+      } catch (_) {}
+    }
+  }
+
+  /**
+   * Speaks a short English prompt during hands-free voice feedback mode using `speechSynthesis`
+   * while keeping the mic strictly gated (`feedbackSpeaking = true`) so cabin audio never self-triggers.
+   */
+  _speakVoiceFeedbackPrompt(text, token) {
+    return new Promise((resolve) => {
+      if (!this.isActive || this.feedbackFlowToken !== token) {
+        resolve(false);
+        return;
+      }
+      this.feedbackSpeaking = true;
+      this.listeningForUser = false;
+      this.stopPlaybackImmediately();
+      this._speakBrowserFallbackIfAvailable(
+        text,
+        () => {
+          if (this.feedbackFlowToken !== token || !this.isActive) {
+            this.feedbackSpeaking = false;
+            resolve(false);
+            return;
+          }
+          this.feedbackSpeaking = false;
+          resolve(true);
+        },
+        { lang: 'en-US', rate: 0.96 }
+      );
+    });
+  }
+
+  /**
+   * Transcribes locally buffered 16kHz PCM audio during voice feedback dictation or confirmation
+   * via Gemini REST `generateContent` (`audio/wav`) without disturbing the `car_a2dp` mic stream.
+   */
+  async _transcribeVoiceFeedbackPcm(pcmChunks = [], mode = 'dictating') {
+    const apiKey = (this.lastLiveConfig && this.lastLiveConfig.apiKey ? this.lastLiveConfig.apiKey : '').trim();
+    if (!apiKey || typeof fetch !== 'function' || !Array.isArray(pcmChunks) || pcmChunks.length < 3) {
+      return { ok: false, error: 'rest_asr_unavailable' };
+    }
+
+    const wavBase64 = encodePcm16ChunksToWavBase64(pcmChunks, 16000);
+    if (!wavBase64) {
+      return { ok: false, error: 'empty_wav' };
+    }
+
+    const startMs = performance.now();
+    const models = ['models/gemini-2.5-flash', 'models/gemini-flash-lite-latest'];
+    const promptText =
+      mode === 'confirming'
+        ? "Transcribe the speaker's short confirmation reply verbatim (for example: yes, confirm, send it, redo, try again, cancel, no, don't send, or Mandarin equivalents like 確定, 取消, 重錄). Return ONLY what they said. If the audio is only road noise or silence with no intelligible speech, return exactly NONE."
+        : "Transcribe the driver's spoken app feedback verbatim. It is primarily English and may mention Taiwanese Mandarin words or technical terms like Antigravity, FSRS, Bluetooth, A2DP, or Gboard. Return ONLY the clean spoken feedback text with natural punctuation. If the audio is only road noise, breathing, or silence with no intelligible speech, return exactly NONE.";
+
+    const timeoutMs = mode === 'confirming' ? 5000 : 8500;
+    let lastErr = 'voice_feedback_asr_failed';
+    for (const modelName of models) {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(new Error(`feedback_asr_timeout (${modelName})`)), timeoutMs);
+      try {
+        const generationConfig = { temperature: 0 };
+        if (modelName.includes('2.5')) {
+          generationConfig.thinkingConfig = { thinkingBudget: 0 };
+        }
+        const resp = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/${modelName}:generateContent?key=${encodeURIComponent(apiKey)}`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              contents: [
+                {
+                  role: 'user',
+                  parts: [
+                    { inlineData: { mimeType: 'audio/wav', data: wavBase64 } },
+                    { text: promptText }
+                  ]
+                }
+              ],
+              generationConfig
+            }),
+            signal: ctrl.signal
+          }
+        );
+        if (!resp.ok) {
+          lastErr = `HTTP ${resp.status} on ${modelName}`;
+          if (resp.status === 401 || resp.status === 403) break;
+          continue;
+        }
+        const data = await resp.json();
+        const rawText = (
+          data?.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('') || ''
+        )
+          .replace(/^["'「『\s]+|["'」』\s]+$/g, '')
+          .trim();
+
+        const elapsedMs = Math.round(performance.now() - startMs);
+        const wavKB = Number(((wavBase64.length * 0.75) / 1024).toFixed(1));
+        if (
+          !rawText ||
+          /^NONE\.?$/i.test(rawText) ||
+          (!/[\u4e00-\u9fff]/.test(rawText) && !/[a-zA-Z]{2,}/.test(rawText))
+        ) {
+          return {
+            ok: true,
+            transcript: '',
+            model: modelName.replace(/^models\//, ''),
+            elapsedMs,
+            wavKB
+          };
+        }
+        return {
+          ok: true,
+          transcript: rawText,
+          model: modelName.replace(/^models\//, ''),
+          elapsedMs,
+          wavKB
+        };
+      } catch (err) {
+        lastErr = err?.message || String(err);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    return {
+      ok: false,
+      error: lastErr,
+      elapsedMs: Math.round(performance.now() - startMs),
+      wavKB: Number(((wavBase64.length * 0.75) / 1024).toFixed(1))
+    };
+  }
+
+  _armFeedbackIdleTimer(token, mode) {
+    if (this.feedbackIdleTimer) {
+      clearTimeout(this.feedbackIdleTimer);
+      this.feedbackIdleTimer = null;
+    }
+    const waitMs = mode === 'confirming' ? 10500 : 14000;
+    this.feedbackIdleTimer = setTimeout(() => {
+      this.feedbackIdleTimer = null;
+      if (!this.isActive || this.feedbackFlowToken !== token || this.feedbackMode !== mode) {
+        return;
+      }
+      if (this.userSpokeInTurn || this.feedbackSpeaking) return;
+
+      this.listeningForUser = false;
+      if (mode === 'dictating') {
+        this.feedbackEmptyRetries += 1;
+        if (this.feedbackEmptyRetries <= 1) {
+          this._promptVoiceFeedbackDictation(
+            token,
+            "I didn't hear anything. Please speak your feedback after the tone, or say cancel."
+          );
+        } else {
+          this._finishAndResumeLessonAfterVoiceFeedback(
+            token,
+            'No feedback heard. Returning to your lesson.',
+            'skip'
+          );
+        }
+      } else if (mode === 'confirming') {
+        this.feedbackConfirmRetries += 1;
+        if (this.feedbackConfirmRetries <= 1) {
+          this._promptVoiceFeedbackConfirmation(
+            token,
+            this.feedbackDraftText,
+            'Still waiting to confirm. Say yes or confirm to send your feedback, redo to record again, or cancel to discard.'
+          );
+        } else {
+          this._finishAndResumeLessonAfterVoiceFeedback(
+            token,
+            "Didn't hear a confirmation, so I didn't send it. Returning to your lesson.",
+            'skip'
+          );
+        }
+      }
+    }, waitMs);
+  }
+
+  /**
+   * Starts the hands-free two-step Voice Feedback flow from inside an active tutoring session
+   * WITHOUT ending, skipping, or penalizing the current vocabulary word.
+   */
+  startVoiceFeedbackFlow(initialDraft = '', triggerSource = 'voice') {
+    if (!this.isActive || this.wordTerminalActionLocked) return;
+
+    this._cancelVoiceFeedbackFlow();
+    const token = this.feedbackFlowToken;
+
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.isReconnecting = false;
+    this.pendingManualForceOnConnect = false;
+    this.pendingCustomPromptOnConnect = null;
+    this.commandAwaitingReply = false;
+    this.replayInFlight = false;
+    this.tutorTurnActive = false;
+    this.listeningForUser = false;
+    this._closeRawSocketOnly();
+    this.stopPlaybackImmediately();
+
+    const cleanedDraft = String(initialDraft || '').trim();
+    this.feedbackDraftText = cleanedDraft;
+    this.feedbackEmptyRetries = 0;
+    this.feedbackConfirmRetries = 0;
+
+    debugLogger.log(
+      'info',
+      'voice_feedback_started',
+      `Entered hands-free voice feedback mode (${triggerSource})${cleanedDraft ? ' with inline draft' : ''}`,
+      {
+        triggerSource,
+        hasInlineDraft: Boolean(cleanedDraft),
+        draftPreview: cleanedDraft ? cleanedDraft.slice(0, 80) : null,
+        preservedTurns: this.wordTurns.length
+      }
+    );
+
+    this.playChime('start');
+
+    if (cleanedDraft) {
+      this._promptVoiceFeedbackConfirmation(token, cleanedDraft);
+    } else {
+      this._promptVoiceFeedbackDictation(
+        token,
+        'Feedback mode. Go ahead and speak your feedback after the tone, or say cancel.'
+      );
+    }
+  }
+
+  async _promptVoiceFeedbackDictation(token, promptText) {
+    if (!this.isActive || this.feedbackFlowToken !== token) return;
+    this.feedbackMode = 'dictating';
+    this._emitState('speaking', 'Feedback mode — listen for tone...');
+
+    const ok = await this._speakVoiceFeedbackPrompt(promptText, token);
+    if (!ok || !this.isActive || this.feedbackFlowToken !== token) return;
+
+    this.playChime('ack');
+    this._beginListeningTurn('Speak your feedback (or say Cancel)...', false);
+    this.postPlaybackCooldownUntil = performance.now() + 420;
+    this._armFeedbackIdleTimer(token, 'dictating');
+  }
+
+  async _promptVoiceFeedbackConfirmation(token, draftText, customPromptText = null) {
+    if (!this.isActive || this.feedbackFlowToken !== token) return;
+    this.feedbackMode = 'confirming';
+    this.feedbackDraftText = String(draftText || '').trim();
+
+    this._emitState('speaking', 'Confirming feedback — listen...');
+    if (!customPromptText) {
+      this.onTranscript('tutor', `[Feedback Draft] "${this.feedbackDraftText}" — Say Confirm, Redo, or Cancel.`);
+      this.onTranscript('turn_end', '');
+    }
+
+    const spokenPrompt =
+      customPromptText ||
+      `Got it. Here is your feedback: ${this.feedbackDraftText}. Say confirm or yes to send it, redo to record again, or cancel to discard.`;
+
+    debugLogger.log(
+      'info',
+      'voice_feedback_confirm_prompt',
+      `Asking second confirmation before sending feedback (${this.feedbackDraftText.length} chars)`,
+      { draftPreview: this.feedbackDraftText.slice(0, 100), retry: this.feedbackConfirmRetries }
+    );
+
+    const ok = await this._speakVoiceFeedbackPrompt(spokenPrompt, token);
+    if (!ok || !this.isActive || this.feedbackFlowToken !== token) return;
+
+    this.playChime('ack');
+    this._beginListeningTurn('Confirm feedback: Say Yes, Redo, or Cancel', false);
+    this.postPlaybackCooldownUntil = performance.now() + 420;
+    this._armFeedbackIdleTimer(token, 'confirming');
+  }
+
+  async _handleVoiceFeedbackTurnCommitted(recordedChunks = [], hadUserSpeech = false, reason = '') {
+    const token = this.feedbackFlowToken;
+    const mode = this.feedbackMode;
+    if (!this.isActive || !mode) return;
+
+    if (!hadUserSpeech && (!Array.isArray(recordedChunks) || recordedChunks.length < 3)) {
+      if (mode === 'dictating') {
+        this.feedbackEmptyRetries += 1;
+        if (this.feedbackEmptyRetries <= 1) {
+          this._promptVoiceFeedbackDictation(
+            token,
+            "I didn't catch that. Please speak your feedback after the tone, or say cancel."
+          );
+        } else {
+          this._finishAndResumeLessonAfterVoiceFeedback(
+            token,
+            'No feedback heard. Returning to your lesson.',
+            'skip'
+          );
+        }
+      } else if (mode === 'confirming') {
+        this.feedbackConfirmRetries += 1;
+        if (this.feedbackConfirmRetries <= 1) {
+          this._promptVoiceFeedbackConfirmation(
+            token,
+            this.feedbackDraftText,
+            "I didn't catch your answer. Say confirm or yes to send, redo to record again, or cancel to discard."
+          );
+        } else {
+          this._finishAndResumeLessonAfterVoiceFeedback(
+            token,
+            "Didn't hear a clear confirmation, so I didn't send it. Returning to your lesson.",
+            'skip'
+          );
+        }
+      }
+      return;
+    }
+
+    this.playChime('ack');
+    this._emitState(
+      'connecting',
+      mode === 'confirming' ? 'Checking your confirmation...' : 'Transcribing your feedback...'
+    );
+
+    const asr = await this._transcribeVoiceFeedbackPcm(recordedChunks, mode);
+    if (!this.isActive || this.feedbackFlowToken !== token) return;
+
+    if (!asr.ok) {
+      debugLogger.log('warn', 'voice_feedback_asr_error', `Voice feedback transcription failed: ${asr.error}`, {
+        mode,
+        reason,
+        elapsedMs: asr.elapsedMs
+      });
+      this._finishAndResumeLessonAfterVoiceFeedback(
+        token,
+        'Could not transcribe right now due to network. Returning to your lesson.',
+        'skip'
+      );
+      return;
+    }
+
+    const spoken = String(asr.transcript || '').trim();
+    debugLogger.log(
+      'info',
+      mode === 'confirming' ? 'voice_feedback_confirm_heard' : 'voice_feedback_dictation_heard',
+      `Voice feedback (${mode}) transcribed in ${asr.elapsedMs}ms: ${spoken || '[empty]'}`,
+      { mode, model: asr.model, elapsedMs: asr.elapsedMs, wavKB: asr.wavKB, chars: spoken.length }
+    );
+
+    if (mode === 'dictating') {
+      if (!spoken) {
+        this.feedbackEmptyRetries += 1;
+        if (this.feedbackEmptyRetries <= 1) {
+          this._promptVoiceFeedbackDictation(
+            token,
+            "I didn't catch that. Please speak your feedback after the tone, or say cancel."
+          );
+        } else {
+          this._finishAndResumeLessonAfterVoiceFeedback(
+            token,
+            'No feedback heard. Returning to your lesson.',
+            'skip'
+          );
+        }
+        return;
+      }
+
+      // Check if user said "cancel" / "never mind" during dictation
+      if (
+        spoken.length <= 28 &&
+        /^(?:cancel|never\s?mind|stop|discard|abort|forget\s+it|no\s+thanks|取消|算了|不要)[\s.!?。！？]*$/i.test(
+          spoken
+        )
+      ) {
+        debugLogger.log('info', 'voice_feedback_cancelled', 'User cancelled voice feedback during dictation');
+        this._finishAndResumeLessonAfterVoiceFeedback(
+          token,
+          'Feedback cancelled. Returning to your lesson.',
+          'skip'
+        );
+        return;
+      }
+
+      this.feedbackEmptyRetries = 0;
+      this.feedbackConfirmRetries = 0;
+      this._promptVoiceFeedbackConfirmation(token, spoken);
+      return;
+    }
+
+    // mode === 'confirming'
+    const decision = classifyVoiceFeedbackConfirmation(spoken);
+    debugLogger.log(
+      'info',
+      'voice_feedback_confirm_decision',
+      `Confirmation reply "${spoken}" classified as "${decision}"`,
+      { decision, spoken }
+    );
+
+    if (decision === 'confirm') {
+      this.feedbackMode = 'submitting';
+      this._emitState('connecting', 'Sending feedback to Antigravity...');
+      try {
+        const res = await this.onSubmitVoiceFeedback({
+          feedback: this.feedbackDraftText,
+          source: 'voice_command'
+        });
+        if (!this.isActive || this.feedbackFlowToken !== token) return;
+        if (res && res.ok) {
+          this.onTranscript('tutor', `[Feedback Sent] "${this.feedbackDraftText}"`);
+          this.onTranscript('turn_end', '');
+          this._finishAndResumeLessonAfterVoiceFeedback(
+            token,
+            'Feedback sent to Antigravity. Returning to your lesson.',
+            'complete'
+          );
+        } else {
+          this._finishAndResumeLessonAfterVoiceFeedback(
+            token,
+            'Could not send feedback right now. Returning to your lesson.',
+            'skip'
+          );
+        }
+      } catch (err) {
+        debugLogger.log('error', 'voice_feedback_submit_error', err.message || String(err));
+        this._finishAndResumeLessonAfterVoiceFeedback(
+          token,
+          'Could not send feedback right now. Returning to your lesson.',
+          'skip'
+        );
+      }
+      return;
+    }
+
+    if (decision === 'redo') {
+      this.feedbackDraftText = '';
+      this.feedbackEmptyRetries = 0;
+      this.feedbackConfirmRetries = 0;
+      this._promptVoiceFeedbackDictation(
+        token,
+        "Okay, let's redo it. Speak your feedback after the tone, or say cancel."
+      );
+      return;
+    }
+
+    if (decision === 'cancel') {
+      debugLogger.log('info', 'voice_feedback_cancelled', 'User discarded voice feedback at confirmation step');
+      this._finishAndResumeLessonAfterVoiceFeedback(
+        token,
+        'Feedback discarded. Returning to your lesson.',
+        'skip'
+      );
+      return;
+    }
+
+    // Unclear reply -> safely re-prompt once, never send accidentally!
+    this.feedbackConfirmRetries += 1;
+    if (this.feedbackConfirmRetries <= 1) {
+      const heardSnippet = spoken ? `I heard ${spoken}. ` : "I didn't catch that. ";
+      this._promptVoiceFeedbackConfirmation(
+        token,
+        this.feedbackDraftText,
+        `${heardSnippet}Please say confirm or yes to send your feedback, redo to record again, or cancel to discard.`
+      );
+    } else {
+      debugLogger.log(
+        'warn',
+        'voice_feedback_cancelled_unclear',
+        'Cancelled feedback safely after 2 unclear confirmation attempts'
+      );
+      this._finishAndResumeLessonAfterVoiceFeedback(
+        token,
+        "Didn't hear a clear confirmation, so I didn't send it. Returning to your lesson.",
+        'skip'
+      );
+    }
+  }
+
+  async _finishAndResumeLessonAfterVoiceFeedback(token, closingSpeech, chimeType = 'complete') {
+    if (!this.isActive || this.feedbackFlowToken !== token) return;
+    if (this.feedbackIdleTimer) {
+      clearTimeout(this.feedbackIdleTimer);
+      this.feedbackIdleTimer = null;
+    }
+    this.playChime(chimeType);
+    this._emitState('speaking', closingSpeech);
+    await this._speakVoiceFeedbackPrompt(closingSpeech, token);
+    if (!this.isActive || this.feedbackFlowToken !== token) return;
+
+    this.feedbackMode = null;
+    this.feedbackDraftText = '';
+    this.feedbackEmptyRetries = 0;
+    this.feedbackConfirmRetries = 0;
+    this.feedbackSpeaking = false;
+
+    if (this.wordTerminalActionLocked || this.intentionalClose || !this.currentWord || !this.lastLiveConfig) {
+      return;
+    }
+
+    this._emitState('connecting', 'Resuming your lesson...');
+    try {
+      await this._openSocketWithFallbacks(
+        this.currentWord,
+        this.lastLiveConfig,
+        this.wordTurns.length > 0,
+        0
+      );
+    } catch (err) {
+      debugLogger.log('error', 'voice_feedback_resume_failed', err.message || String(err));
+      this._attemptAutoReconnect(1006, 'voice_feedback_resume');
+    }
+  }
+
+  /**
    * Repeats ONLY the tutor's most recent completed prompt/question/correction and continues
    * from the current conversation phase — NEVER resetting back to Phase 1 unless the session
    * is currently at the initial Phase 1 English prompt!
@@ -3857,6 +4687,19 @@ export class GeminiLiveVoicePipeline {
   repeatLastTutorPrompt(source = 'button') {
     if (!this.isActive || this.wordTerminalActionLocked || !this.currentWord) {
       return false;
+    }
+    if (this.feedbackMode === 'confirming' && this.feedbackDraftText) {
+      this.playChime('ack');
+      this._promptVoiceFeedbackConfirmation(this.feedbackFlowToken, this.feedbackDraftText);
+      return true;
+    }
+    if (this.feedbackMode === 'dictating') {
+      this.playChime('ack');
+      this._promptVoiceFeedbackDictation(
+        this.feedbackFlowToken,
+        'Feedback mode. Speak your feedback after the tone, or say cancel.'
+      );
+      return true;
     }
     if (source === 'button' || String(source).startsWith('steering')) {
       this.playChime('ack');
@@ -4167,6 +5010,7 @@ export class GeminiLiveVoicePipeline {
   }
 
   closeCurrentWordSocket() {
+    this._cancelVoiceFeedbackFlow();
     this.intentionalClose = true;
     this.isActive = false;
     this.isReconnecting = false;

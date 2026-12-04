@@ -14,7 +14,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;700&family=Noto+Sans+TC:wght@500;700&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./index.css?v=32" />
+  <link rel="stylesheet" href="./index.css?v=33" />
 </head>
 <body>
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
@@ -471,7 +471,7 @@
       </div>
 
       <div class="info-callout">
-        <strong>Automated App Iteration:</strong> Feedback sent here is queued in your Google Sheet's <code>Feedback</code> tab (with optional diagnostic logs). Antigravity polls for new items every 15 minutes, implements fixes, and pushes updates directly to this app.
+        <strong>Hands-Free or Typed Feedback:</strong> Say <strong>"Send feedback"</strong> anytime while driving (dictate → hear read-back → say <strong>"Confirm"</strong>, <strong>"Redo"</strong>, or <strong>"Cancel"</strong>), or type here. Feedback is queued in your Google Sheet's <code>Feedback</code> tab with redacted diagnostic logs for Antigravity.
       </div>
 
       <div class="form-grid">
@@ -531,7 +531,7 @@
     </div>
   </div>
 
-  <script type="module" src="./app.js?v=32"></script>
+  <script type="module" src="./app.js?v=33"></script>
   <script>
     if ('serviceWorker' in navigator) {
       let refreshing = false;
@@ -543,7 +543,7 @@
         }
       });
       window.addEventListener('load', () => {
-        navigator.serviceWorker.register('./sw.js?v=32').then((reg) => {
+        navigator.serviceWorker.register('./sw.js?v=33').then((reg) => {
           reg.update().catch(() => {});
         }).catch(() => {});
       });
