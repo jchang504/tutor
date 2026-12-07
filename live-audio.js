@@ -20,11 +20,25 @@
  *    Back (repeat last prompt) & Forward (skip word) controls and screen-off background operation.
  */
 
-import { debugLogger, getNetworkSnapshot } from './debug-logger.js?v=34';
-import { numberedPinyinToToneMarks } from './pinyin-utils.js?v=34';
+import { debugLogger, getNetworkSnapshot } from './debug-logger.js?v=35';
+import { numberedPinyinToToneMarks } from './pinyin-utils.js?v=35';
 
 const LIVE_WS_ENDPOINT =
   'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent';
+
+/**
+ * Keeps voice timbre consistent if a socket ever falls back from 2.5 Native Audio to 3.1 Flash Live:
+ * `Fenrir` on 3.1 Flash Live sounds noticeably higher-pitched and hyper-energetic compared to 2.5,
+ * whereas `Charon` matches 2.5's calm, natural male register cleanly.
+ */
+export function resolveVoiceNameForModel(requestedVoice = 'Aoede', modelId = '') {
+  const voice = String(requestedVoice || 'Aoede').trim() || 'Aoede';
+  const model = String(modelId || '').toLowerCase();
+  if (model.includes('3.1') && voice.toLowerCase() === 'fenrir') {
+    return 'Charon';
+  }
+  return voice;
+}
 
 /**
  * Wraps an array of base64-encoded 16kHz mono PCM16 chunks into a valid base64 RIFF/WAVE file
@@ -124,7 +138,10 @@ export function trimTrailingSilencePcmChunks(
     }
   }
 
-  const cutoffRms = Math.max(minFloorRms, Math.min(0.075, maxRms * peakRatio));
+  // Estimate clip's ambient road-noise floor from the 25th percentile of non-zero chunks
+  const nonZero = rmsList.filter((r) => r > 0.0005).sort((a, b) => a - b);
+  const p25Rms = nonZero.length >= 6 ? nonZero[Math.floor(nonZero.length * 0.25)] : 0;
+  const cutoffRms = Math.max(minFloorRms, p25Rms * 1.55, maxRms * peakRatio);
   let lastVoiced = -1;
   for (let i = rmsList.length - 1; i >= 0; i--) {
     if (rmsList[i] >= cutoffRms) {
@@ -1436,15 +1453,15 @@ export class GeminiLiveVoicePipeline {
 
     this.micSourceNode = this.audioCtx.createMediaStreamSource(this.micStream);
     if (this.audioRoutingMode === 'car_a2dp' && typeof this.audioCtx.createBiquadFilter === 'function') {
-      // Gentle 120Hz high-pass filter + 1.25x linear gain strips tire/cabin rumble without WebRTC AGC/SCO!
+      // 200Hz high-pass filter + 0.85x linear gain strips freeway tire/wind rumble while preserving voice formants (300–3400Hz)!
       const hp = this.audioCtx.createBiquadFilter();
       hp.type = 'highpass';
-      hp.frequency.value = 120;
+      hp.frequency.value = 200;
       hp.Q.value = 0.707;
       this.micSourceNode.connect(hp);
       if (typeof this.audioCtx.createGain === 'function') {
         const mg = this.audioCtx.createGain();
-        mg.gain.value = 1.25;
+        mg.gain.value = 0.85;
         hp.connect(mg);
         mg.connect(this.workletNode);
         this.micGainNode = mg;
@@ -1466,7 +1483,7 @@ export class GeminiLiveVoicePipeline {
         label: trackLabel,
         isBluetooth: Boolean(this.activeMicInfo.isBluetooth),
         routingMode: this.audioRoutingMode,
-        highpassHz: this.micHighpassNode ? 120 : null,
+        highpassHz: this.micHighpassNode ? 200 : null,
         linearGain: this.micGainNode ? this.micGainNode.gain.value : null,
         preferredMicDeviceId:
           this.preferredMicDeviceId === 'auto'
@@ -1680,10 +1697,15 @@ export class GeminiLiveVoicePipeline {
     const inputRate = this.audioCtx ? this.audioCtx.sampleRate : 24000;
     const pcm16Base64 = this._downsampleAndEncodePcm16(float32Samples, inputRate, 16000);
 
-    // Calibrated for Bluetooth Call HFP & Phone Speakerphone hardware AGC:
-    // Real speech arrives at ~0.12–0.37 RMS while minor car bumps/blinkers sit at ~0.012–0.026 RMS.
-    // Floor of 0.020 (3 frames = 300ms, or 2 frames when >= 0.036) blocks road-noise false triggers!
-    const speechStartThreshold = Math.max(0.020, Math.min(0.045, this.noiseFloor * 3.2));
+    const isCarA2dp = this.audioRoutingMode === 'car_a2dp';
+    const maxNoiseCap = isCarA2dp ? 0.12 : 0.03;
+
+    // In `car_a2dp` (`NS=false`), freeway tire/wind noise can sit at 0.03–0.07 RMS, while driver speech
+    // peaks at 0.12–0.38 RMS. Allow `noiseFloor` and `speechStartThreshold` to scale above 0.045 so
+    // steady highway noise never false-triggers `user_speech_start` or wedges Live server VAD!
+    const speechStartThreshold = isCarA2dp
+      ? Math.max(0.025, Math.min(0.18, this.noiseFloor * 2.2))
+      : Math.max(0.020, Math.min(0.045, this.noiseFloor * 3.2));
 
     if (!this.userSpokeInTurn) {
       // Keep a local 500ms (5-frame) PCM16 pre-roll ring buffer in memory instead of streaming
@@ -1716,7 +1738,7 @@ export class GeminiLiveVoicePipeline {
           this.utteranceReplayAttempts = 0;
           this.speechSegmentsInTurn = 1;
           this.turnVoicedMs = requiredFrames * 100;
-          this.turnPeakSpeechRms = Math.max(0.03, Math.min(0.4, rawRms));
+          this.turnPeakSpeechRms = Math.max(0.03, Math.min(0.45, rawRms));
           this.silenceFramesSentInPause = 0;
           this.resumeSpeechFrames = 0;
           this.pausePreRollBuffer = [];
@@ -1749,6 +1771,7 @@ export class GeminiLiveVoicePipeline {
             {
               rawRms: Number(rawRms.toFixed(4)),
               threshold: Number(speechStartThreshold.toFixed(4)),
+              noiseFloor: Number(this.noiseFloor.toFixed(4)),
               ...(this.feedbackMode ? { feedbackMode: this.feedbackMode } : {}),
               ...(padQuietFrames > 0 ? { padQuietFrames } : {}),
               ...(!this.feedbackMode && !wsOpenNow
@@ -1765,19 +1788,16 @@ export class GeminiLiveVoicePipeline {
         const updatedNoise =
           rawRms < this.noiseFloor
             ? 0.85 * this.noiseFloor + 0.15 * rawRms
-            : 0.96 * this.noiseFloor + 0.04 * rawRms;
-        const maxNoiseCap = this.audioRoutingMode === 'car_a2dp' ? 0.040 : 0.025;
+            : 0.94 * this.noiseFloor + 0.06 * rawRms;
         this.noiseFloor = Math.max(0.0002, Math.min(maxNoiseCap, updatedNoise));
       }
       return;
     }
 
-    // In `car_a2dp` (`NS=false`), continuous highway tire/cabin rumble sits around ~0.015–0.032 RMS
-    // while human speech peaks at ~0.12–0.45 RMS. Keep a firm margin above ambient noise & relative
-    // to true speech peak so end-of-speech ALWAYS triggers reliably without needing manual Done!
-    const isCarA2dp = this.audioRoutingMode === 'car_a2dp';
+    // Keep a firm margin above live highway ambient noise & relative to true speech peak
+    // so end-of-speech ALWAYS triggers cleanly in both regular tutoring and voice feedback mode!
     const speechContinueThreshold = isCarA2dp
-      ? Math.max(0.022, Math.min(0.072, Math.max(this.noiseFloor * 2.5, this.turnPeakSpeechRms * 0.24)))
+      ? Math.max(0.025, Math.min(0.16, Math.max(this.noiseFloor * 1.65, this.turnPeakSpeechRms * 0.28)))
       : Math.max(0.012, Math.min(0.042, Math.max(this.noiseFloor * 2.4, this.turnPeakSpeechRms * 0.16)));
     const silenceBeforeFrame = now - this.lastVoiceActivityTime;
 
@@ -1835,7 +1855,6 @@ export class GeminiLiveVoicePipeline {
 
     // Gently track rising/falling cabin road noise during pauses so VAD stays calibrated at highway speeds
     if (rawRms < speechContinueThreshold * 0.85) {
-      const maxNoiseCap = isCarA2dp ? 0.040 : 0.025;
       const pauseNoise = 0.94 * this.noiseFloor + 0.06 * rawRms;
       this.noiseFloor = Math.max(0.0002, Math.min(maxNoiseCap, pauseNoise));
     }
@@ -2361,22 +2380,37 @@ export class GeminiLiveVoicePipeline {
       return { ok: false, error: 'rest_asr_unavailable' };
     }
 
-    const wavBase64 = encodePcm16ChunksToWavBase64(pcmChunks, 16000);
+    const trimmedChunks = trimTrailingSilencePcmChunks(pcmChunks, {
+      minFloorRms: this.audioRoutingMode === 'car_a2dp' ? 0.025 : 0.015,
+      peakRatio: 0.22,
+      keepTailChunks: 3,
+      maxChunks: 260
+    });
+    const wavBase64 = encodePcm16ChunksToWavBase64(trimmedChunks, 16000);
     if (!wavBase64) {
       return { ok: false, error: 'empty_wav' };
     }
 
     const startMs = performance.now();
-    const models = ['models/gemini-2.5-flash', 'models/gemini-flash-lite-latest'];
+    // Try `gemini-flash-lite-latest` FIRST (fast & reliable over cellular) before `gemini-2.5-flash`
+    const models = ['models/gemini-flash-lite-latest', 'models/gemini-2.5-flash'];
     const promptText =
       'Transcribe the speaker\'s Taiwanese Mandarin (Traditional Chinese) speech in this audio verbatim. ' +
       'Return ONLY the spoken Traditional Chinese text with normal punctuation (keep any English word the speaker actually said). ' +
       'If the audio contains only background noise, road noise, breathing, or silence with no intelligible speech, return exactly NONE.';
 
+    const net = getNetworkSnapshot();
+    const isSlowNet =
+      (typeof net?.rttMs === 'number' && net.rttMs >= 150) ||
+      net?.eff === '3g' ||
+      net?.eff === '2g' ||
+      net?.eff === 'slow-2g';
+    const timeoutMs = isSlowNet ? 9500 : 6500;
+
     let lastErr = 'rest_asr_failed';
     for (const modelName of models) {
       const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(new Error(`rest_asr_timeout (${modelName})`)), 4200);
+      const timer = setTimeout(() => ctrl.abort(new Error(`rest_asr_timeout (${modelName})`)), timeoutMs);
       try {
         const generationConfig = { temperature: 0 };
         if (modelName.includes('2.5')) {
@@ -3339,12 +3373,13 @@ export class GeminiLiveVoicePipeline {
 
       ws.onopen = () => {
         wsOpenMs = Math.round(performance.now() - connectStartMs);
+        const effectiveVoiceName = resolveVoiceNameForModel(voiceName, modelId);
         const generationConfig = {
           responseModalities: ['AUDIO'],
           speechConfig: {
             voiceConfig: {
               prebuiltVoiceConfig: {
-                voiceName: voiceName
+                voiceName: effectiveVoiceName
               }
             }
           }
@@ -3726,14 +3761,15 @@ export class GeminiLiveVoicePipeline {
     this.currentTurnUserTranscript = '';
     this.currentTurnInterimUserTranscript = '';
     this.lastCountdownText = '';
-    // Bluetooth A2DP to car head units has ~450–850ms of wireless codec + DSP playback latency
-    // AFTER WebAudio's local buffer ends. Holding the mic gated for ~1050ms (+ outputLatency)
-    // in `car_a2dp` (`AEC=false`) completely eliminates self-echo ("去呢?" / "中文" / "Sim.")!
+    // Bluetooth A2DP to car head units has ~450–800ms of wireless codec + DSP playback latency
+    // AFTER WebAudio's local buffer ends. Holding the mic gated for ~900ms (+ outputLatency, max 1100ms)
+    // in `car_a2dp` (`AEC=false`) eliminates self-echo without clipping the user's opening syllable!
     const reportedOutputMs =
       this.audioCtx && Number.isFinite(this.audioCtx.outputLatency) && this.audioCtx.outputLatency > 0
-        ? Math.min(250, Math.round(this.audioCtx.outputLatency * 1000))
+        ? Math.min(200, Math.round(this.audioCtx.outputLatency * 1000))
         : 0;
-    const cooldownMs = this.audioRoutingMode === 'car_a2dp' ? 1050 + reportedOutputMs : 320;
+    const cooldownMs =
+      this.audioRoutingMode === 'car_a2dp' ? Math.min(1100, 900 + reportedOutputMs) : 320;
     this.postPlaybackCooldownUntil = skipCooldown ? 0 : performance.now() + cooldownMs;
 
     this._emitState('listening', customLabel || this._defaultListeningLabel());
@@ -4328,10 +4364,8 @@ export class GeminiLiveVoicePipeline {
     }
 
     const startMs = performance.now();
-    const models =
-      mode === 'confirming'
-        ? ['models/gemini-flash-lite-latest', 'models/gemini-2.5-flash']
-        : ['models/gemini-2.5-flash', 'models/gemini-flash-lite-latest'];
+    // Use `gemini-flash-lite-latest` first (proven fast & accurate over cellular) with `gemini-2.5-flash` fallback
+    const models = ['models/gemini-flash-lite-latest', 'models/gemini-2.5-flash'];
     const promptText =
       mode === 'confirming'
         ? "Transcribe the speaker's short confirmation reply verbatim (for example: yes, confirm, send it, redo, try again, cancel, no, don't send, or Mandarin equivalents like 確定, 取消, 重錄). Return ONLY what they said. If the audio is only road noise or silence with no intelligible speech, return exactly NONE."
@@ -4836,6 +4870,15 @@ export class GeminiLiveVoicePipeline {
       return;
     }
 
+    // Wait for Bluetooth A2DP speakers to finish playing `"Returning to your lesson."` before reopening
+    // listening so the trailing word (`"lesson"`) never echoes back into the mic!
+    if (this.audioRoutingMode === 'car_a2dp') {
+      await new Promise((r) => setTimeout(r, 850));
+      if (!this.isActive || this.feedbackFlowToken !== token || this.wordTerminalActionLocked || this.intentionalClose) {
+        return;
+      }
+    }
+
     this._emitState('connecting', 'Resuming your lesson...');
     try {
       await this._openSocketWithFallbacks(
@@ -4926,6 +4969,16 @@ export class GeminiLiveVoicePipeline {
     if (this.commandWatchdogTimer) {
       clearTimeout(this.commandWatchdogTimer);
     }
+    const net = getNetworkSnapshot();
+    const isSlowNet =
+      (typeof net?.rttMs === 'number' && net.rttMs >= 150) ||
+      net?.eff === '3g' ||
+      net?.eff === '2g' ||
+      net?.eff === 'slow-2g';
+    // Match 2.5 Native Audio's real cellular TTFA (~2.0–5.5s) so Repeat Prompt doesn't
+    // prematurely kill a healthy socket and rotate to 3.1-flash-live (different voice timbre)!
+    const waitMs = isSlowNet ? 7800 : 6200;
+
     this.commandWatchdogTimer = setTimeout(() => {
       this.commandWatchdogTimer = null;
       if (
@@ -4940,12 +4993,13 @@ export class GeminiLiveVoicePipeline {
 
       const attempt = (cmdSpec.retryCount || 0) + 1;
       if (attempt === 1 && this.currentWord && this.lastLiveConfig) {
-        const nextOffset = String(this.activeModelId || '').includes('3.1') ? 0 : 1;
+        // Retry once on a clean primary (`2.5-native-1225`) socket first to preserve consistent voice!
+        const nextOffset = 0;
         debugLogger.log(
           'warn',
           'button_command_timeout_retry',
-          `No tutor audio 3800ms after ${cmdSpec.tag}; retrying on clean socket`,
-          { tag: cmdSpec.tag, nextOffset, net: getNetworkSnapshot() }
+          `No tutor audio ${waitMs}ms after ${cmdSpec.tag}; retrying on clean primary socket`,
+          { tag: cmdSpec.tag, waitMs, nextOffset, net: getNetworkSnapshot() }
         );
         this.sendTextCommand(cmdSpec.text, {
           tag: cmdSpec.tag,
@@ -4971,7 +5025,7 @@ export class GeminiLiveVoicePipeline {
         this._emitState('speaking', 'Repeating last prompt...');
         this._speakBrowserFallbackIfAvailable(cmdSpec.fallbackSpeechText, () => {
           if (this.isActive && !this.wordTerminalActionLocked) {
-            this._beginListeningTurn(null, true);
+            this._beginListeningTurn(null, false);
           }
         });
       } else {
@@ -4983,7 +5037,7 @@ export class GeminiLiveVoicePipeline {
         );
         this._beginListeningTurn('Ready — please speak in Mandarin', true);
       }
-    }, 3800);
+    }, waitMs);
   }
 
   /**
