@@ -20,8 +20,8 @@
  *    Back (repeat last prompt) & Forward (skip word) controls and screen-off background operation.
  */
 
-import { debugLogger, getNetworkSnapshot } from './debug-logger.js?v=35';
-import { numberedPinyinToToneMarks } from './pinyin-utils.js?v=35';
+import { debugLogger, getNetworkSnapshot } from './debug-logger.js?v=36';
+import { numberedPinyinToToneMarks } from './pinyin-utils.js?v=36';
 
 const LIVE_WS_ENDPOINT =
   'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent';
@@ -38,6 +38,49 @@ export function resolveVoiceNameForModel(requestedVoice = 'Aoede', modelId = '')
     return 'Charon';
   }
   return voice;
+}
+
+/**
+ * Physics-based power-domain & variance-aware VAD thresholds for driving cabins.
+ * Acoustic signals add in power (`sqrt(noise^2 + speech^2)`), NOT linearly (`noise * 2.2`).
+ * On a steady highway (`noiseFloor=0.040, noiseJitter=0.004`), this triggers cleanly on a normal
+ * relaxed speaking voice (~0.058 RMS total) instead of forcing the driver to shout (>0.088 RMS),
+ * while automatically raising the margin on bumpy/gusty roads when `noiseJitter` spikes!
+ */
+export function computeAdaptiveCarVadThresholds({
+  noiseFloor = 0.004,
+  noiseJitter = 0.002,
+  turnPeakSpeechRms = 0.08,
+  isCarA2dp = true
+} = {}) {
+  const nf = Math.max(0.0002, Number(noiseFloor) || 0.004);
+  const jitter = Math.max(0.0005, Number(noiseJitter) || 0.002);
+  const peak = Math.max(0.03, Number(turnPeakSpeechRms) || 0.08);
+
+  if (!isCarA2dp) {
+    return {
+      speechStartThreshold: Math.max(0.020, Math.min(0.045, nf * 3.2)),
+      speechContinueThreshold: Math.max(0.012, Math.min(0.042, Math.max(nf * 2.4, peak * 0.16)))
+    };
+  }
+
+  // Power-domain speech addition: preserves responsive ~0.025 threshold when parked/quiet
+  // while scaling gracefully in power (sqrt(N^2 + S^2)) on steady highways (~0.054 at N=0.038)
+  const minSpeechAdd = 0.024 + Math.min(0.018, nf * 0.38);
+  const powerDomainStart = Math.sqrt(nf * nf + minSpeechAdd * minSpeechAdd);
+  // Statistical variance guard: blocks steady highway hum (+jitter) AND bumpy/gusty transients
+  const varianceStart = nf + Math.max(0.013, jitter * 3.2, nf * 0.32);
+  const speechStartThreshold = Math.max(0.024, Math.min(0.15, Math.max(powerDomainStart, varianceStart)));
+
+  // Continue threshold stays cleanly above steady highway noise while preserving soft trailing syllables
+  const noiseContinueFloor = nf + Math.max(0.010, jitter * 2.2, nf * 0.26);
+  const peakContinueFloor = peak * 0.20;
+  const speechContinueThreshold = Math.max(
+    0.016,
+    Math.min(0.14, Math.max(noiseContinueFloor, peakContinueFloor))
+  );
+
+  return { speechStartThreshold, speechContinueThreshold };
 }
 
 /**
@@ -141,7 +184,7 @@ export function trimTrailingSilencePcmChunks(
   // Estimate clip's ambient road-noise floor from the 25th percentile of non-zero chunks
   const nonZero = rmsList.filter((r) => r > 0.0005).sort((a, b) => a - b);
   const p25Rms = nonZero.length >= 6 ? nonZero[Math.floor(nonZero.length * 0.25)] : 0;
-  const cutoffRms = Math.max(minFloorRms, p25Rms * 1.55, maxRms * peakRatio);
+  const cutoffRms = Math.max(minFloorRms, p25Rms + Math.max(0.012, p25Rms * 0.35), maxRms * peakRatio);
   let lastVoiced = -1;
   for (let i = rmsList.length - 1; i >= 0; i--) {
     if (rmsList[i] >= cutoffRms) {
@@ -715,6 +758,7 @@ export class GeminiLiveVoicePipeline {
     this.micStream = null;
     this.micSourceNode = null;
     this.micHighpassNode = null;
+    this.micLowpassNode = null;
     this.micGainNode = null;
     this.workletNode = null;
     this.workletLoaded = false;
@@ -794,6 +838,8 @@ export class GeminiLiveVoicePipeline {
     this.lastVoiceActivityTime = 0;
     this.lastCountdownText = '';
     this.noiseFloor = 0.0035;
+    this.noiseJitter = 0.002;
+    this._lastAutoGainAdjustMs = 0;
     this.turnFramesCount = 0;
     this.turnZeroFramesCount = 0;
     this.turnRawMaxRms = 0;
@@ -1303,6 +1349,12 @@ export class GeminiLiveVoicePipeline {
       } catch (_) {}
       this.micHighpassNode = null;
     }
+    if (this.micLowpassNode) {
+      try {
+        this.micLowpassNode.disconnect();
+      } catch (_) {}
+      this.micLowpassNode = null;
+    }
     if (this.micGainNode) {
       try {
         this.micGainNode.disconnect();
@@ -1453,22 +1505,31 @@ export class GeminiLiveVoicePipeline {
 
     this.micSourceNode = this.audioCtx.createMediaStreamSource(this.micStream);
     if (this.audioRoutingMode === 'car_a2dp' && typeof this.audioCtx.createBiquadFilter === 'function') {
-      // 200Hz high-pass filter + 0.85x linear gain strips freeway tire/wind rumble while preserving voice formants (300–3400Hz)!
+      // Speech-band bandpass (240Hz–3800Hz) strips both freeway tire rumble (<240Hz) AND wind/HVAC hiss (>3800Hz)
+      // while preserving Mandarin tones & English speech formants, paired with baseline-adaptive gain!
       const hp = this.audioCtx.createBiquadFilter();
       hp.type = 'highpass';
-      hp.frequency.value = 200;
+      hp.frequency.value = 240;
       hp.Q.value = 0.707;
+
+      const lp = this.audioCtx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.value = 3800;
+      lp.Q.value = 0.707;
+
       this.micSourceNode.connect(hp);
+      hp.connect(lp);
       if (typeof this.audioCtx.createGain === 'function') {
         const mg = this.audioCtx.createGain();
-        mg.gain.value = 0.85;
-        hp.connect(mg);
+        mg.gain.value = 1.0;
+        lp.connect(mg);
         mg.connect(this.workletNode);
         this.micGainNode = mg;
       } else {
-        hp.connect(this.workletNode);
+        lp.connect(this.workletNode);
       }
       this.micHighpassNode = hp;
+      this.micLowpassNode = lp;
     } else {
       this.micSourceNode.connect(this.workletNode);
     }
@@ -1483,7 +1544,8 @@ export class GeminiLiveVoicePipeline {
         label: trackLabel,
         isBluetooth: Boolean(this.activeMicInfo.isBluetooth),
         routingMode: this.audioRoutingMode,
-        highpassHz: this.micHighpassNode ? 200 : null,
+        highpassHz: this.micHighpassNode ? 240 : null,
+        lowpassHz: this.micLowpassNode ? 3800 : null,
         linearGain: this.micGainNode ? this.micGainNode.gain.value : null,
         preferredMicDeviceId:
           this.preferredMicDeviceId === 'auto'
@@ -1528,6 +1590,12 @@ export class GeminiLiveVoicePipeline {
         this.micHighpassNode.disconnect();
       } catch (_) {}
       this.micHighpassNode = null;
+    }
+    if (this.micLowpassNode) {
+      try {
+        this.micLowpassNode.disconnect();
+      } catch (_) {}
+      this.micLowpassNode = null;
     }
     if (this.micGainNode) {
       try {
@@ -1700,12 +1768,12 @@ export class GeminiLiveVoicePipeline {
     const isCarA2dp = this.audioRoutingMode === 'car_a2dp';
     const maxNoiseCap = isCarA2dp ? 0.12 : 0.03;
 
-    // In `car_a2dp` (`NS=false`), freeway tire/wind noise can sit at 0.03–0.07 RMS, while driver speech
-    // peaks at 0.12–0.38 RMS. Allow `noiseFloor` and `speechStartThreshold` to scale above 0.045 so
-    // steady highway noise never false-triggers `user_speech_start` or wedges Live server VAD!
-    const speechStartThreshold = isCarA2dp
-      ? Math.max(0.025, Math.min(0.18, this.noiseFloor * 2.2))
-      : Math.max(0.020, Math.min(0.045, this.noiseFloor * 3.2));
+    const { speechStartThreshold, speechContinueThreshold } = computeAdaptiveCarVadThresholds({
+      noiseFloor: this.noiseFloor,
+      noiseJitter: this.noiseJitter,
+      turnPeakSpeechRms: this.turnPeakSpeechRms,
+      isCarA2dp
+    });
 
     if (!this.userSpokeInTurn) {
       // Keep a local 500ms (5-frame) PCM16 pre-roll ring buffer in memory instead of streaming
@@ -1720,7 +1788,7 @@ export class GeminiLiveVoicePipeline {
         const requiredFrames =
           this.feedbackMode === 'confirming'
             ? 2
-            : rawRms >= Math.max(0.036, speechStartThreshold * 1.4)
+            : rawRms >= Math.max(0.036, speechStartThreshold * 1.35)
             ? 2
             : 3;
         if (this.consecutiveSpeechFrames >= requiredFrames) {
@@ -1772,6 +1840,8 @@ export class GeminiLiveVoicePipeline {
               rawRms: Number(rawRms.toFixed(4)),
               threshold: Number(speechStartThreshold.toFixed(4)),
               noiseFloor: Number(this.noiseFloor.toFixed(4)),
+              noiseJitter: Number(this.noiseJitter.toFixed(4)),
+              ...(this.micGainNode ? { gain: Number(this.micGainNode.gain.value.toFixed(2)) } : {}),
               ...(this.feedbackMode ? { feedbackMode: this.feedbackMode } : {}),
               ...(padQuietFrames > 0 ? { padQuietFrames } : {}),
               ...(!this.feedbackMode && !wsOpenNow
@@ -1785,26 +1855,40 @@ export class GeminiLiveVoicePipeline {
         }
       } else {
         this.consecutiveSpeechFrames = 0;
+        const absDev = Math.abs(rawRms - this.noiseFloor);
+        this.noiseJitter = Math.max(0.0005, Math.min(0.025, 0.88 * this.noiseJitter + 0.12 * absDev));
         const updatedNoise =
           rawRms < this.noiseFloor
             ? 0.85 * this.noiseFloor + 0.15 * rawRms
-            : 0.94 * this.noiseFloor + 0.06 * rawRms;
+            : 0.92 * this.noiseFloor + 0.08 * rawRms;
         this.noiseFloor = Math.max(0.0002, Math.min(maxNoiseCap, updatedNoise));
+
+        // Smoothly adapt `car_a2dp` pre-gain when idle as driving noise shifts (parked -> city -> highway),
+        // scaling `noiseFloor` and `noiseJitter` proportionally so VAD thresholds stay glitch-free!
+        if (isCarA2dp && this.micGainNode && now - this._lastAutoGainAdjustMs >= 2500) {
+          const curGain = this.micGainNode.gain.value || 1.0;
+          const rawAmbient = this.noiseFloor / curGain;
+          const targetGain =
+            rawAmbient < 0.012 ? 1.15 : rawAmbient > 0.075 ? 0.85 : 1.0;
+          if (Math.abs(targetGain - curGain) >= 0.04) {
+            const nextGain = Number((curGain + (targetGain - curGain) * 0.5).toFixed(2));
+            const ratio = nextGain / curGain;
+            this.micGainNode.gain.value = nextGain;
+            this.noiseFloor = Math.max(0.0002, Math.min(maxNoiseCap, this.noiseFloor * ratio));
+            this.noiseJitter = Math.max(0.0005, Math.min(0.025, this.noiseJitter * ratio));
+            this._lastAutoGainAdjustMs = now;
+          }
+        }
       }
       return;
     }
 
-    // Keep a firm margin above live highway ambient noise & relative to true speech peak
-    // so end-of-speech ALWAYS triggers cleanly in both regular tutoring and voice feedback mode!
-    const speechContinueThreshold = isCarA2dp
-      ? Math.max(0.025, Math.min(0.16, Math.max(this.noiseFloor * 1.65, this.turnPeakSpeechRms * 0.28)))
-      : Math.max(0.012, Math.min(0.042, Math.max(this.noiseFloor * 2.4, this.turnPeakSpeechRms * 0.16)));
     const silenceBeforeFrame = now - this.lastVoiceActivityTime;
 
     let isVoicedSpeech = false;
     if (silenceBeforeFrame <= 300) {
       isVoicedSpeech = rawRms >= speechContinueThreshold;
-    } else if (rawRms >= Math.max(speechStartThreshold * 1.25, speechContinueThreshold * 1.45)) {
+    } else if (rawRms >= Math.max(speechStartThreshold * 1.15, speechContinueThreshold * 1.3)) {
       isVoicedSpeech = true;
     } else if (rawRms >= speechContinueThreshold) {
       this.resumeSpeechFrames += 1;
@@ -1853,8 +1937,10 @@ export class GeminiLiveVoicePipeline {
       return;
     }
 
-    // Gently track rising/falling cabin road noise during pauses so VAD stays calibrated at highway speeds
-    if (rawRms < speechContinueThreshold * 0.85) {
+    // Gently track rising/falling cabin road noise & jitter during pauses so VAD stays calibrated
+    if (rawRms < speechContinueThreshold * 0.9) {
+      const absDev = Math.abs(rawRms - this.noiseFloor);
+      this.noiseJitter = Math.max(0.0005, Math.min(0.025, 0.92 * this.noiseJitter + 0.08 * absDev));
       const pauseNoise = 0.94 * this.noiseFloor + 0.06 * rawRms;
       this.noiseFloor = Math.max(0.0002, Math.min(maxNoiseCap, pauseNoise));
     }
@@ -1876,7 +1962,7 @@ export class GeminiLiveVoicePipeline {
           : this.feedbackMode === 'dictating'
           ? this.turnVoicedMs <= 300 && this.turnPeakSpeechRms < 0.06
           : !this._getCombinedLiveUserTranscript() &&
-            this.turnVoicedMs <= 550 &&
+            this.turnVoicedMs <= 350 &&
             this.turnPeakSpeechRms < 0.095;
 
       if (isBriefNonSpeech) {
