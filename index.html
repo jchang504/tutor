@@ -14,178 +14,102 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;700&family=Noto+Sans+TC:wght@500;700&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./index.css?v=36" />
+  <link rel="stylesheet" href="./index.css?v=37" />
 </head>
 <body>
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
   <div class="app-shell">
-    <!-- Top Header -->
+    <!-- Compact Single-Row Top Bar -->
     <header class="top-header">
       <div class="brand-group">
         <div class="brand-seal" aria-hidden="true">臺</div>
-        <div class="brand-titles">
-          <h1>Mandarin Driving Tutor</h1>
-          <div class="brand-subtitle">Hands-Free Taiwanese Mandarin · FSRS v5</div>
+        <div class="brand-meta">
+          <h1>Mandarin Tutor</h1>
+          <button id="connection-badge" class="conn-chip conn-warn" type="button" aria-label="Backend Connection Status">
+            <span class="conn-dot" aria-hidden="true"></span>
+            <span id="connection-badge-text">Checking</span>
+          </button>
         </div>
       </div>
 
       <div class="header-actions">
-        <button id="btn-open-feedback" class="icon-btn icon-btn-accent" type="button" aria-label="Send Feedback to Antigravity">
-          <span>Feedback</span>
-        </button>
-        <button id="btn-open-logs" class="icon-btn" type="button" aria-label="Open Debug Logs for Gemini">
+        <button id="btn-open-logs" class="header-pill" type="button" aria-label="Open Debug Logs">
           <span id="logs-alert-dot" class="alert-dot hidden" aria-hidden="true"></span>
           <span>Logs</span>
         </button>
-        <button id="btn-open-import" class="icon-btn" type="button" aria-label="Import Hanping or TOCFL Vocab">
-          <span>Sync</span>
+        <button id="btn-open-feedback" class="header-pill" type="button" aria-label="Send Feedback to Antigravity">
+          <span>Feedback</span>
         </button>
-        <button id="btn-open-settings" class="icon-btn" type="button" aria-label="Open Backend Settings">
+        <button id="btn-open-settings" class="header-pill" type="button" aria-label="Open Settings">
           <span>Settings</span>
         </button>
       </div>
     </header>
 
-    <!-- Deck Status Strip -->
-    <section class="status-strip" aria-label="Vocabulary Deck Status">
-      <div class="stats-Inline">
-        <div class="stat-chip">
-          <strong id="stat-due">0</strong>
-          <span>Due</span>
-        </div>
-        <div class="stat-chip">
-          <strong id="stat-new">0</strong>
-          <span>New</span>
-        </div>
-        <div class="stat-chip">
-          <strong id="stat-learned">0</strong>
-          <span>Learned</span>
-        </div>
-      </div>
-      <div style="display:flex; align-items:center; gap:8px;">
-        <span id="stat-source-mix" style="font-size:0.74rem; color:var(--text-muted);">Hanping + TOCFL</span>
-        <span id="connection-badge" class="badge badge-warn">Checking...</span>
-      </div>
-    </section>
-
-    <!-- Main Eyes-Free Driving Stage -->
-    <main id="driving-stage" class="driving-stage">
-      <div class="stage-top-meta">
-        <div class="stage-progress-group">
-          <div class="stage-progress-header">
-            <span id="stage-progress-text">Batch: 20 words (90% Due / 10% New)</span>
-            <span id="stage-status-pill" data-state="idle">Tap Start to begin</span>
-          </div>
-          <div class="progress-track">
+    <!-- Single-Screen Eyes-Free Driving Cockpit -->
+    <main id="driving-stage" class="driving-cockpit">
+      <!-- Slim Progress & Study Mode Row -->
+      <div class="cockpit-meta-row">
+        <div class="progress-summary">
+          <span id="stage-progress-text" class="progress-label">Ready · 20 words</span>
+          <div class="progress-track" aria-hidden="true">
             <div id="stage-progress-fill" class="progress-fill"></div>
           </div>
-          <div class="stage-subbar">
-            <button id="active-audio-pill" class="audio-pill-btn" type="button" title="Tap to configure Car Bluetooth / Speakerphone Audio">
-              Audio: Car Bluetooth Media (A2DP)
-            </button>
-            <div class="stage-subbar-right">
-              <button
-                id="btn-blackout-screen"
-                class="blackout-pill-btn"
-                type="button"
-                disabled
-                title="Pure-black OLED screen saver that keeps Chrome & microphone live while driving"
-              >
-                Blackout
-              </button>
-              <div class="study-mode-toggle" role="group" aria-label="Study Mode">
-                <button id="btn-mode-mixed" class="study-mode-btn active" type="button" aria-pressed="true">
-                  Mixed
-                </button>
-                <button id="btn-mode-new-only" class="study-mode-btn" type="button" aria-pressed="false">
-                  New Only
-                </button>
-              </div>
-            </div>
-          </div>
+        </div>
+
+        <div class="study-mode-toggle" role="group" aria-label="Study Mode">
+          <button id="btn-mode-mixed" class="study-mode-btn active" type="button" aria-pressed="true">
+            Mixed
+          </button>
+          <button id="btn-mode-new-only" class="study-mode-btn" type="button" aria-pressed="false">
+            New
+          </button>
         </div>
       </div>
 
-      <!-- Deterministic Conversation Loop Stepper -->
-      <div class="phase-stepper" aria-label="Practice Loop">
-        <div id="phase-step-1" class="phase-step active">1. Translate Sentence</div>
-        <div id="phase-step-2" class="phase-step">2. Tutor Follow-Up</div>
-        <div id="phase-step-3" class="phase-step">3. Your Reply</div>
-        <div id="phase-step-4" class="phase-step">4. Score &amp; Next</div>
-      </div>
-
-      <!-- Spoken English Prompt & Target Word Card -->
-      <section class="prompt-box" aria-label="Current Sentence Prompt">
-        <div class="prompt-eyebrow">
-          <span>English Sentence to Translate</span>
-          <span id="target-meta-badge">HANPING · TOCFL</span>
-        </div>
-
+      <!-- Compact Glanceable Prompt Card -->
+      <section class="prompt-card" aria-label="Current Sentence Prompt">
         <p id="english-prompt-text" class="english-prompt-text">
-          Ready for hands-free Taiwanese Mandarin practice.
+          Tap the circle to start hands-free practice.
         </p>
-
-        <div id="target-word-box" class="target-word-row spoiler-masked">
-          <div class="target-word-details">
-            <span id="target-hanzi" class="target-hanzi">•••</span>
-            <span id="target-phonetics" class="target-phonetics">Hidden while translating</span>
-            <span id="target-gloss" class="target-gloss"></span>
-          </div>
-          <button id="btn-toggle-reveal" class="peek-btn" type="button">Peek Target Word</button>
-        </div>
+        <button id="btn-toggle-reveal" class="target-reveal-bar spoiler-masked hidden" type="button" aria-label="Peek or hide target word">
+          <span id="target-hanzi" class="target-hanzi">•••</span>
+          <span id="target-phonetics" class="target-phonetics">Tap to peek</span>
+        </button>
       </section>
 
-      <!-- Giant Eyes-Free Tap Orb -->
+      <!-- Hero Oversized Voice Button (Start / Pause / Resume) -->
       <div class="orb-zone">
-        <button id="voice-orb" class="voice-orb" type="button" data-state="idle" aria-label="Toggle Voice Session">
-          <span class="orb-hanzi">VOICE</span>
-          <span id="voice-orb-label" class="orb-sublabel">Tap to Start</span>
+        <button id="voice-orb" class="voice-orb" type="button" data-state="idle" aria-label="Start or Pause Voice Session">
+          <span class="orb-inner-ring" aria-hidden="true"></span>
+          <span id="voice-orb-title" class="orb-title">START</span>
+          <span id="voice-orb-label" class="orb-sublabel">Tap to begin</span>
         </button>
       </div>
 
-      <!-- Last Word FSRS Score Feedback Banner -->
-      <div id="last-score-banner" class="score-banner hidden" aria-live="polite"></div>
-
-      <!-- Live Voice Transcript Feed -->
-      <div id="live-transcript-feed" class="transcript-feed" aria-live="polite">
-        <p class="transcript-placeholder">
-          Hands-free voice transcript appears here. Tutor reads the English sentence, coaches your Mandarin until native-natural, and asks a follow-up question using the target word.
-        </p>
+      <!-- Fixed Single-Line Score / Voice Hint Strip -->
+      <div id="last-score-banner" class="score-strip" aria-live="polite">
+        <span class="score-strip-muted">Voice commands: “repeat” · “hint” · “send feedback”</span>
       </div>
 
-      <!-- Oversized Driving Controls -->
-      <div class="driving-controls">
-        <button id="btn-start-driving" class="primary-drive-btn" type="button">
-          Start Driving Session (20 Words)
+      <!-- Slim 3-Action Bottom Bar -->
+      <div class="cockpit-footer-actions">
+        <button id="btn-repeat-prompt" class="footer-action-btn" type="button" disabled>
+          Repeat
         </button>
-        <div style="display:flex; gap:10px; width:100%;">
-          <button id="btn-done-speaking" class="primary-drive-btn hidden" type="button" style="flex:1.3; background: var(--accent-jade, #10b981);">
-            ✓ Done Speaking
-          </button>
-          <button id="btn-pause-resume" class="primary-drive-btn hidden" type="button" style="flex:1; background: var(--accent-amber);">
-            Pause
-          </button>
-        </div>
-
-        <div class="secondary-drive-grid">
-          <button id="btn-repeat-prompt" class="drive-tile-btn" type="button" disabled>
-            <span class="tile-zh">Repeat</span>
-            <span class="tile-en">Last Prompt</span>
-          </button>
-          <button id="btn-ask-hint" class="drive-tile-btn" type="button" disabled>
-            <span class="tile-zh">Hint</span>
-            <span class="tile-en">Give a Clue</span>
-          </button>
-          <button id="btn-skip-word" class="drive-tile-btn" type="button" disabled>
-            <span class="tile-zh">Skip</span>
-            <span class="tile-en">Next Word</span>
-          </button>
-          <button id="btn-end-session" class="drive-tile-btn" type="button" disabled>
-            <span class="tile-zh">Stop</span>
-            <span class="tile-en">End Session</span>
-          </button>
-        </div>
+        <button
+          id="btn-blackout-screen"
+          class="footer-action-btn"
+          type="button"
+          disabled
+          title="Pure-black OLED screen saver that keeps Chrome and microphone live while driving"
+        >
+          Blackout
+        </button>
+        <button id="btn-end-session" class="footer-action-btn footer-action-danger" type="button" disabled>
+          End
+        </button>
       </div>
     </main>
   </div>
@@ -196,6 +120,20 @@
       <div class="modal-header">
         <h2 id="settings-title">Backend &amp; Tutor Settings</h2>
         <button id="btn-close-settings" class="btn-secondary" type="button">Close</button>
+      </div>
+
+      <div class="settings-deck-card" aria-label="Vocabulary Deck Summary">
+        <div class="settings-deck-stats">
+          <div class="stat-chip"><strong id="stat-due">0</strong><span>Due</span></div>
+          <div class="stat-chip"><strong id="stat-new">0</strong><span>New</span></div>
+          <div class="stat-chip"><strong id="stat-learned">0</strong><span>Learned</span></div>
+        </div>
+        <div class="settings-deck-footer">
+          <span id="stat-source-mix" class="field-hint">Hanping + TOCFL</span>
+          <button id="btn-open-import" class="btn-secondary btn-compact" type="button">
+            Sync Vocab (Anki / TOCFL)
+          </button>
+        </div>
       </div>
 
       <div class="info-callout">
@@ -531,7 +469,7 @@
     </div>
   </div>
 
-  <script type="module" src="./app.js?v=36"></script>
+  <script type="module" src="./app.js?v=37"></script>
   <script>
     if ('serviceWorker' in navigator) {
       let refreshing = false;
@@ -543,7 +481,7 @@
         }
       });
       window.addEventListener('load', () => {
-        navigator.serviceWorker.register('./sw.js?v=36').then((reg) => {
+        navigator.serviceWorker.register('./sw.js?v=37').then((reg) => {
           reg.update().catch(() => {});
         }).catch(() => {});
       });

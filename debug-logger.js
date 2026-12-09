@@ -11,7 +11,7 @@
  *   Markdown diagnostic bundle (`<18KB`) for 1-tap sharing with Gemini.
  */
 
-export const APP_VERSION = 'v36';
+export const APP_VERSION = 'v37';
 const LOG_STORAGE_KEY = 'tw_tutor_debug_logs_v1';
 const LOG_VERSION_KEY = 'tw_tutor_debug_logs_version_v1';
 const MAX_LOG_ENTRIES = 400;
@@ -456,6 +456,7 @@ class DebugLogger {
       e.event === 'word_restarted' ||
       e.event === 'word_skipped' ||
       e.event === 'word_graded_ai' ||
+      e.event === 'word_graded_fallback' ||
       e.event === 'word_graded_heuristic_fallback' ||
       e.event === 'utterance_audio_replayed' ||
       e.event === 'rest_asr_fallback_succeeded' ||

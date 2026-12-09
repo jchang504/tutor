@@ -14,12 +14,12 @@
  */
 
 import { computeDeterministicScore, computeFsrsV5, scoreLabel } from './fsrs.js';
-import { APP_VERSION, debugLogger, getNetworkSnapshot } from './debug-logger.js?v=36';
+import { APP_VERSION, debugLogger, getNetworkSnapshot } from './debug-logger.js?v=37';
 import {
   ENABLE_USER_ASK_BACK_FLOW,
   GeminiLiveVoicePipeline
-} from './live-audio.js?v=36';
-import { numberedPinyinToToneMarks } from './pinyin-utils.js?v=36';
+} from './live-audio.js?v=37';
+import { numberedPinyinToToneMarks } from './pinyin-utils.js?v=37';
 import { SAMPLE_TAIWAN_BATCH } from './sample-vocab.js';
 
 /**
@@ -48,10 +48,6 @@ export function formatLocalTimestamp(isoStr = '', { timeZone } = {}) {
   }
 }
 
-function escapeRegExp(str = '') {
-  return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
 export function isValidFreshSentencePair(
   word,
   nextMandarin,
@@ -76,469 +72,132 @@ export function isValidFreshSentencePair(
 export function compactRubricSummary(t = {}) {
   if (!t || typeof t !== 'object') return {};
   return {
-    recalled: Boolean(t.recalled_target_without_hint),
-    ...(t.used_synonym_first ? { synonymFirst: true } : {}),
+    recalled: t.target_word_recalled !== false,
     ...(t.needed_hint ? { hint: true } : {}),
-    ...(t.minor_grammar_or_tone_fix ? { minorFix: true } : {}),
-    ...(t.major_mistake ? { majorMistake: true } : {}),
+    attempts: Math.max(1, Number(t.pronunciation_attempts) || 1),
+    grammarErrors: Math.max(0, Number(t.grammar_errors) || 0),
+    fluency: String(t.conversation_fluency || 'good'),
+    ...(t.target_word_tone_corrected ? { targetToneCorrected: true } : {}),
     ...(t.notes ? { notes: String(t.notes).slice(0, 90) } : {})
   };
 }
 
-function hasMorphologicalRootOfTarget(userTxt = '', target = '') {
-  const u = String(userTxt || '');
-  const t = String(target || '').trim();
-  if (!u || t.length < 3 || u.includes(t)) return false;
-  const prefix = t.slice(0, t.length - 1);
-  const suffix = t.slice(1);
-  return (prefix.length >= 2 && u.includes(prefix)) || (suffix.length >= 2 && u.includes(suffix));
-}
-
 /**
- * Inspects completed dialogue turns across BOTH Phase 1 (translation) and Phase 3
- * (follow-up question reply) to separate:
- * - Benign synonym redirects (student used a valid synonym or morphological variant like `這樣` for `這樣子`
- *   while target word was hidden, then used target word cleanly — even if the tutor gave a disambiguating clue
- *   or named `targetTraditional` while redirecting from that praised synonym) -> MUST score 4 (`Easy`)!
- * - Corrections on NON-target words or general Phase 3 sentence structure (tone/pronunciation fixes,
- *   measure-word/grammar tweaks, full-sentence grammar remodels, or English-to-Mandarin word translations
- *   where `targetTraditional` itself was not the error) -> MUST NOT penalize the FSRS score for the target word!
- * - Real spoiler hints / surrenders or real pronunciation/tone/grammar corrections on `targetTraditional` itself.
+ * Backup telemetry used ONLY when background AI transcript grading is unavailable (offline/timeout/error).
+ * Deterministically maps to Score 3 (`3 · Good`) in both `fsrs.js` and `apps-script/Code.gs`.
  */
-export function analyzeTurnCorrections(wordTurns = [], targetTraditional = '') {
-  const turns = (Array.isArray(wordTurns) ? wordTurns : []).filter(
-    (item) => item && String(item.text || '').trim()
-  );
-  const target = String(targetTraditional || '').trim();
-  const targetChars = target ? Array.from(new Set([...target])) : [];
-  const escapedCharClass = targetChars.map((ch) => escapeRegExp(ch)).join('');
-
-  const surrenderRe =
-    /給我提示|\bhint\b|給我答案|直接告訴我|我不知道|不知道怎麼翻|整句怎麼說|想不起來|忘了怎麼說/i;
-  const repeatRequestRe =
-    /^(再說一次|再講一次|再唸一次|請再說一次|請再講一次|請重複一次|重複一次|可以再說一次嗎|沒聽清楚|聽不清楚|再聽一次|再說一次英文|repeat|say that again|repeat that|can you repeat that)[。！？!?\s]*$/i;
-
-  let synonymRedirects = 0;
-  let nonTargetCorrections = 0;
-  let pronunciationCorrections = 0;
-  let grammarCorrections = 0;
-  let tutorRevealedTargetWord = false;
-  let tutorGaveSpoilerHint = false;
-  let userAskedForTargetHint = false;
-  let seenTutorTurns = 0;
-  let studentProducedTargetSoFar = false;
-  let inFollowUpPhase = false;
-  let phase1CompletedWithoutSpoiler = false;
-
-  for (let i = 0; i < turns.length; i++) {
-    const t = turns[i];
-    if (!t || !t.text) continue;
-
-    if (t.role === 'user') {
-      if (!inFollowUpPhase && !studentProducedTargetSoFar && surrenderRe.test(t.text)) {
-        if (!(target && t.text.includes(target))) {
-          userAskedForTargetHint = true;
-        }
-      }
-      if (
-        target &&
-        t.text.includes(target) &&
-        !tutorRevealedTargetWord &&
-        !tutorGaveSpoilerHint &&
-        !userAskedForTargetHint
-      ) {
-        studentProducedTargetSoFar = true;
-      }
-      continue;
-    }
-
-    if (t.role !== 'tutor') continue;
-    seenTutorTurns += 1;
-    if (seenTutorTurns === 1) continue; // Skip initial Phase 1 English prompt turn
-
-    // If the user pressed the Repeat button (two consecutive tutor turns with no user turn in between),
-    // never double-count the repeated prompt as an extra error!
-    const immediatePrevTurn = i > 0 ? turns[i - 1] : null;
-    if (immediatePrevTurn && immediatePrevTurn.role === 'tutor') {
-      continue;
-    }
-
-    const txt = t.text;
-    const isRetryTurn =
-      /把這句話翻成中文|翻成中文|再說一次|再完整說一次|重新說一次|再唸一次|整句話|整句說|整句回答|把你的回答|完整的句子|試著用|試著換|換成(我們)?今天|換成另|給你一點提示|提示你一下/.test(
-        txt
-      );
-
-    const hasQuestionSignal =
-      /[？?]|什麼|甚麼|哪裡|哪兒|哪個|哪一種|哪邊|怎麼|怎樣|為什麼|還是|有沒有|嗎|呢|多久|幾點|幾次|幾個|多少|誰|([一-龥])不\1|([一-龥])沒\2|喜不喜歡|可不可以|會不會|能不能|常不常|是不是|對不對|好不好/.test(
-        txt
-      );
-
-    // Detect transition into Phase 2 follow-up question (first non-retry tutor turn asking a question)
-    if (!inFollowUpPhase && !isRetryTurn && hasQuestionSignal) {
-      inFollowUpPhase = true;
-      if (!tutorRevealedTargetWord && !tutorGaveSpoilerHint && !userAskedForTargetHint) {
-        phase1CompletedWithoutSpoiler = true;
-      }
-      continue;
-    }
-
-    let prevUserTxt = '';
-    for (let j = i - 1; j >= 0; j--) {
-      if (turns[j] && turns[j].role === 'user' && turns[j].text) {
-        prevUserTxt = turns[j].text;
-        break;
-      }
-    }
-
-    // If the student merely asked the tutor to repeat its last prompt due to road noise (`再說一次` / `Repeat`),
-    // the tutor's repeated prompt is NOT a new mistake or spoiler!
-    if (repeatRequestRe.test(prevUserTxt.trim())) {
-      continue;
-    }
-
-    const prevUserHadTarget = target ? prevUserTxt.includes(target) : false;
-    const prevUserSurrendered = surrenderRe.test(prevUserTxt);
-    const prevUserHasMandarin = /[\u4e00-\u9fff]{2,}/.test(prevUserTxt);
-    const prevUserHasEnglish = /[A-Za-z]{2,}/.test(prevUserTxt);
-    const prevUserHasRootVariant = hasMorphologicalRootOfTarget(prevUserTxt, target);
-    const tutorUtteredTarget = Boolean(target && txt.includes(target));
-    const isMeaningNegated =
-      /意思不太對|意思不對|不太一樣|意思不同|不是這個意思|語法錯了|結構錯了/.test(txt);
-    const hasOmissionCue = /漏了|少了|沒說到|沒有說出|忘了說/.test(txt);
-
-    const hasEquivalencePraise =
-      !isMeaningNegated &&
-      /也可以|意思差不多|意思很接近|意思相近|意思一樣|意思完全對|意思對|完全沒問題|沒問題|很自然|很道地|很棒|很好|不錯|對了|近義詞|同義詞/.test(
-        txt
-      );
-    const hasTargetSwapCue =
-      /換成|換一個|換用|另一個|另外一個|今天(要|想)練|要練習的|這張卡片|目標詞|我們今天/.test(txt);
-    const isDirectTargetSwapPrompt =
-      !isMeaningNegated &&
-      /換成(我們)?今天|換成另(外)?一個.*詞|試著(用|換|換成)(我們)?(今天|另)|要練習的(目標|另一個|那)?詞|今天(要|想)練(習)?的.*詞/.test(
-        txt
-      );
-    const hasRootVariantSwapCue =
-      prevUserHasRootVariant &&
-      !hasOmissionCue &&
-      /加一個|多加|多一個|三個字|四個字|口語裡|換成|今天(要|想)練|要練習/.test(txt);
-
-    // If the tutor explicitly praises the student for having JUST spoken `target` (even if speech-to-text ASR
-    // homophoned or dropped a character in `prevUserTxt`!), that proves the student recalled `target`!
-    const tutorPraisedStudentTarget = Boolean(
-      target &&
-        !isMeaningNegated &&
-        !hasOmissionCue &&
-        !prevUserSurrendered &&
-        !hasTargetSwapCue &&
-        (new RegExp(
-          `「?${escapeRegExp(target)}」?[^。！？!?，,；;]{0,8}(?:用得|說得|唸得|發音)?(?:很好|很棒|很自然|很標準|對了|沒問題|正確|非常標準)`
-        ).test(txt) ||
-          new RegExp(`(?:對|沒錯|很好)[，,！!\\s]*(?:就是)?「${escapeRegExp(target)}」`).test(txt))
-    );
-    if (
-      tutorPraisedStudentTarget &&
-      !tutorRevealedTargetWord &&
-      !tutorGaveSpoilerHint &&
-      !userAskedForTargetHint
-    ) {
-      studentProducedTargetSoFar = true;
-    }
-
-    const isSynonymRedirect =
-      !inFollowUpPhase &&
-      !prevUserHadTarget &&
-      !prevUserSurrendered &&
-      !prevUserHasEnglish &&
-      !isMeaningNegated &&
-      !hasOmissionCue &&
-      ((prevUserHasMandarin && hasEquivalencePraise && hasTargetSwapCue) ||
-        (!tutorUtteredTarget && isDirectTargetSwapPrompt) ||
-        hasRootVariantSwapCue) &&
-      /再說一次|再完整說一次|重新說一次|試著|換成|換一個|加一個|多加|整句|怎麼說|說說看/.test(txt);
-
-    // A synonym redirect occurs when the student already produced a valid Mandarin synonym/variant on Attempt 1,
-    // so it NEVER counts as a target-word spoiler, pronunciation error, or grammar error!
-    if (isSynonymRedirect) {
-      synonymRedirects += 1;
-      continue;
-    }
-
-    // Did the tutor have to utter/reveal the target word itself in a Phase 1 retry before the student recalled it?
-    if (
-      target &&
-      !inFollowUpPhase &&
-      !studentProducedTargetSoFar &&
-      !prevUserHadTarget &&
-      tutorUtteredTarget &&
-      (isRetryTurn || prevUserSurrendered || !prevUserTxt)
-    ) {
-      tutorRevealedTargetWord = true;
-    }
-
-    // Did the tutor give an explicit spoiler hint on a NON-synonym turn before the student recalled the target word?
-    if (
-      !inFollowUpPhase &&
-      !studentProducedTargetSoFar &&
-      !prevUserHadTarget &&
-      /給你一點提示|提示你一下/.test(txt)
-    ) {
-      tutorGaveSpoilerHint = true;
-    }
-
-    const strippedPraise = txt.replace(/發音很(標準|好|清楚|自然|正確)|發音沒問題/g, '');
-
-    // Strip clauses that explicitly praise the target word (e.g. `「經常」用得很好，不過...`)
-    const strippedTargetPraise = target
-      ? strippedPraise.replace(
-          new RegExp(
-            `「?${escapeRegExp(target)}」?[^。！？!?，,；;]{0,10}(很好|很自然|很標準|對了|沒問題|正確)`,
-            'g'
-          ),
-          ''
-        )
-      : strippedPraise;
-
-    // Strip full-sentence model quotes (`「...」` longer than target + 2 chars) so quoting a full corrected
-    // sentence that merely includes `target` in context doesn't falsely blame `target` itself
-    const strippedLongSentenceQuotes = target
-      ? strippedTargetPraise.replace(/「([^」]+)」/g, (m, inner) =>
-          inner.trim().length > target.length + 2 ? '' : m
-        )
-      : strippedTargetPraise;
-
-    const isEnglishWordLookup =
-      /[A-Za-z]{2,}/.test(prevUserTxt) ||
-      /中文(我們)?(可以)?(說|叫|是)|在台灣我們(常)?說/.test(txt);
-
-    const hasToneOrPronFix =
-      /聲調|幾聲|一聲|二聲|三聲|四聲|輕聲|唸成|唸錯|讀音|發音不|發音有誤|發音要|注意.*發音/.test(
-        strippedPraise
-      );
-
-    const hasRealGrammarFix =
-      /語法|語序|量詞|不通順|漏了|少了|句子可以改成|不能這樣用|完整的一句話|完整的句子/.test(txt) ||
-      (!hasToneOrPronFix &&
-        /比較自然|再完整說一次|重新說一次|整句話再說一次|整句回答|把整句/.test(txt));
-
-    if (hasToneOrPronFix) {
-      if (target) {
-        const quotedTargetCharRe = escapedCharClass
-          ? new RegExp(`「[${escapedCharClass}]+」`)
-          : null;
-        const standaloneTargetCharToneRe = escapedCharClass
-          ? new RegExp(
-              `(?<![\\u4e00-\\u9fff])[${escapedCharClass}](?:這個字|的聲調|的發音|要唸|是[一二三四輕]聲|唸[一二三四輕]聲)`
-            )
-          : null;
-        const mentionsTargetCharInError =
-          (target.length >= 2 && strippedLongSentenceQuotes.includes(target)) ||
-          Boolean(quotedTargetCharRe && quotedTargetCharRe.test(strippedLongSentenceQuotes)) ||
-          Boolean(
-            standaloneTargetCharToneRe && standaloneTargetCharToneRe.test(strippedLongSentenceQuotes)
-          );
-        if (
-          !mentionsTargetCharInError &&
-          (inFollowUpPhase || prevUserHadTarget || studentProducedTargetSoFar)
-        ) {
-          nonTargetCorrections += 1;
-          continue;
-        }
-      }
-      pronunciationCorrections += 1;
-      continue;
-    }
-
-    if (hasRealGrammarFix || (isEnglishWordLookup && /再說一次|整句/.test(txt))) {
-      if (target) {
-        const mentionsTargetInGrammarError =
-          target.length >= 2
-            ? strippedLongSentenceQuotes.includes(target)
-            : new RegExp(
-                `「${escapeRegExp(target)}」|(?<![\\u4e00-\\u9fff])${escapeRegExp(target)}(?:這個字|的位置|要放在|後面|前面|不能)`
-              ).test(strippedLongSentenceQuotes);
-        if (
-          !mentionsTargetInGrammarError &&
-          (inFollowUpPhase || prevUserHadTarget || studentProducedTargetSoFar)
-        ) {
-          nonTargetCorrections += 1;
-          continue;
-        }
-      }
-      grammarCorrections += 1;
-    }
-  }
-
-  const studentRecalledWithoutSpoiler = Boolean(
-    (studentProducedTargetSoFar || phase1CompletedWithoutSpoiler) &&
-      !tutorRevealedTargetWord &&
-      !tutorGaveSpoilerHint &&
-      !userAskedForTargetHint
-  );
-
-  return {
-    synonymRedirects,
-    nonTargetCorrections,
-    tutorRevealedTargetWord,
-    tutorGaveSpoilerHint,
-    userAskedForTargetHint,
-    studentRecalledWithoutSpoiler,
-    pronunciationCorrections,
-    grammarCorrections,
-    totalFixes: pronunciationCorrections + grammarCorrections
-  };
-}
-
-/**
- * Instant, deterministic 0ms FSRS rubric derivation from the completed spoken word dialogue.
- * Used immediately when the tutor speaks `「好，我們看下一題！」` so the next word starts right away,
- * and serves as the fallback if background REST JSON grading is offline or times out.
- */
-export function deriveHeuristicTelemetryFromTurns(
-  word = {},
-  wordTurns = [],
-  usedHintButton = false,
-  peeked = false
+export function createDefaultFallbackTelemetry(
+  reason = 'Default score (AI grading unavailable)',
+  forceNeededHint = false
 ) {
-  const turns = Array.isArray(wordTurns) ? wordTurns : [];
-  const target = String(word.traditional || '').trim();
-
-  const {
-    synonymRedirects,
-    nonTargetCorrections,
-    tutorRevealedTargetWord,
-    tutorGaveSpoilerHint,
-    userAskedForTargetHint,
-    pronunciationCorrections,
-    grammarCorrections,
-    totalFixes
-  } = analyzeTurnCorrections(turns, target);
-
-  const neededHint = Boolean(
-    usedHintButton ||
-      peeked ||
-      userAskedForTargetHint ||
-      tutorGaveSpoilerHint ||
-      tutorRevealedTargetWord
-  );
-
-  const pronunciationAttempts = 1 + pronunciationCorrections;
-  const fluency =
-    totalFixes >= 3 || (neededHint && totalFixes >= 2)
-      ? 'struggled'
-      : totalFixes >= 1
-      ? 'good'
-      : 'natural';
-
-  let notes = 'Clean recall & natural conversation';
-  if (neededHint) {
-    notes = usedHintButton
-      ? 'Used Hint button'
-      : peeked
-      ? 'Peeked target word'
-      : tutorRevealedTargetWord
-      ? 'Needed Mandarin for target word'
-      : 'Requested hint';
-  } else if (pronunciationCorrections > 0 && grammarCorrections > 0) {
-    notes = 'Practiced target tones & usage';
-  } else if (pronunciationCorrections > 0) {
-    notes = 'Practiced target word tones';
-  } else if (grammarCorrections > 0) {
-    notes = 'Refined target word usage';
-  } else if (synonymRedirects > 0) {
-    notes = 'Used synonym first, then target word cleanly';
-  } else if (nonTargetCorrections > 0) {
-    notes = 'Target word clean (polished other words)';
-  }
-
-  return {
-    target_word_recalled: !neededHint,
-    needed_hint: neededHint,
-    pronunciation_attempts: pronunciationAttempts,
-    grammar_errors: grammarCorrections,
-    conversation_fluency: fluency,
-    notes
-  };
-}
-
-/**
- * Deterministic post-normalization of the AI JSON grader output:
- * Ensures that:
- * 1. Benign synonym redirects on Attempt 1 (even with disambiguating clues from the tutor) -> Score 4 (`Easy`).
- * 2. Pronunciation, grammar, or English-word corrections strictly on OTHER words besides `targetTraditional`
- *    NEVER penalize the target word's FSRS score -> Score 4 (`Easy`).
- * 3. Ground-truth unassisted recall (student spoke `targetTraditional` without Hint/Peek, without surrendering,
- *    and without the tutor uttering `targetTraditional`) can NEVER be downgraded to Score 1 (`Again`) by LLM hallucination!
- */
-export function normalizeAiGradingTelemetry(
-  parsed = {},
-  wordTurns = [],
-  fallbackTelemetry = {},
-  forceNeededHint = false,
-  targetTraditional = ''
-) {
-  const turnAnalysis = analyzeTurnCorrections(wordTurns, targetTraditional);
-  const hardSpoilerOccurred = Boolean(
-    forceNeededHint ||
-      turnAnalysis.userAskedForTargetHint ||
-      turnAnalysis.tutorGaveSpoilerHint ||
-      turnAnalysis.tutorRevealedTargetWord
-  );
-
-  const verifiedUnassistedRecall =
-    !hardSpoilerOccurred &&
-    (turnAnalysis.studentRecalledWithoutSpoiler ||
-      turnAnalysis.synonymRedirects > 0 ||
-      parsed.synonym_redirect_only === true ||
-      parsed.non_target_corrections_only === true);
-
-  const neededHint = hardSpoilerOccurred
-    ? true
-    : verifiedUnassistedRecall
-    ? false
-    : Boolean(parsed.needed_hint);
-
-  const isCleanSynonymRedirectOnly =
-    !neededHint &&
-    (parsed.synonym_redirect_only === true ||
-      (turnAnalysis.synonymRedirects > 0 && turnAnalysis.totalFixes === 0));
-
-  const isNonTargetCorrectionsOnly =
-    !neededHint &&
-    (parsed.non_target_corrections_only === true ||
-      (Boolean(targetTraditional) &&
-        turnAnalysis.nonTargetCorrections > 0 &&
-        turnAnalysis.totalFixes === 0));
-
-  if (isCleanSynonymRedirectOnly || isNonTargetCorrectionsOnly) {
-    const defaultNote = isCleanSynonymRedirectOnly
-      ? 'Used synonym first, then target word cleanly'
-      : 'Target word clean (polished other words)';
+  if (forceNeededHint) {
     return {
-      target_word_recalled: true,
-      needed_hint: false,
+      target_word_recalled: false,
+      needed_hint: true,
+      target_word_tone_corrected: false,
       pronunciation_attempts: 1,
       grammar_errors: 0,
-      conversation_fluency: 'natural',
-      notes: String(parsed.notes || fallbackTelemetry.notes || defaultNote).slice(0, 60)
+      conversation_fluency: 'good',
+      notes: 'Peeked target word before recall'
     };
   }
+  return {
+    target_word_recalled: true,
+    needed_hint: false,
+    target_word_tone_corrected: false,
+    pronunciation_attempts: 1,
+    grammar_errors: 0,
+    conversation_fluency: 'good',
+    notes: String(reason || 'Default score (AI grading unavailable)').slice(0, 60)
+  };
+}
+
+/**
+ * Pure schema sanitization & self-consistency check on the AI grader JSON output (zero transcript regexes).
+ * Ensures that if the AI itself flagged `target_word_tone_corrected: true`, `pronunciation_attempts` is at
+ * least 2 so Score maps to 3 (`Good`) or 2 (`Hard`), never 4 (`Easy`).
+ */
+export function sanitizeAiGradingResult(parsed = {}, forceNeededHint = false) {
+  const obj = parsed && typeof parsed === 'object' ? parsed : {};
+  const neededHint = Boolean(forceNeededHint || obj.needed_hint);
+  const targetRecalled = neededHint ? false : obj.target_word_recalled !== false;
+  const targetToneCorrected = Boolean(obj.target_word_tone_corrected);
+  const rawAttempts = Math.max(1, Math.round(Number(obj.pronunciation_attempts) || 1));
+  const pronunciationAttempts = targetToneCorrected ? Math.max(2, rawAttempts) : rawAttempts;
+  const grammarErrors = Math.max(0, Math.round(Number(obj.grammar_errors) || 0));
+  const rawFluency = String(obj.conversation_fluency || '').toLowerCase();
+  const fluency = ['natural', 'good', 'struggled'].includes(rawFluency)
+    ? rawFluency
+    : targetToneCorrected || pronunciationAttempts > 1 || grammarErrors > 0
+    ? 'good'
+    : 'natural';
 
   return {
-    target_word_recalled: neededHint
-      ? false
-      : verifiedUnassistedRecall
-      ? true
-      : parsed.target_word_recalled !== false,
+    target_word_recalled: targetRecalled,
     needed_hint: neededHint,
-    pronunciation_attempts: Math.max(1, Number(parsed.pronunciation_attempts) || 1),
-    grammar_errors: Math.max(0, Number(parsed.grammar_errors) || 0),
-    conversation_fluency: ['natural', 'good', 'struggled'].includes(parsed.conversation_fluency)
-      ? parsed.conversation_fluency
-      : fallbackTelemetry.conversation_fluency || 'natural',
-    notes: String(parsed.notes || fallbackTelemetry.notes || '').slice(0, 60)
+    target_word_tone_corrected: targetToneCorrected,
+    pronunciation_attempts: pronunciationAttempts,
+    grammar_errors: grammarErrors,
+    conversation_fluency: fluency,
+    notes: String(obj.notes || '').slice(0, 60)
   };
+}
+
+/**
+ * Builds the full-transcript grading prompt for the AI grader (Stage 2 only, no regex post-overrides).
+ */
+export function buildAiGradingPrompt(word = {}, wordTurns = [], forceNeededHint = false) {
+  const target = String(word.traditional || '').trim();
+  const pinyin = numberedPinyinToToneMarks(word.pinyin || '');
+  const dialogueText = (Array.isArray(wordTurns) ? wordTurns : [])
+    .filter((t) => t && String(t.text || '').trim())
+    .map((t) => `${t.role === 'tutor' ? '老師' : '學生'}：${t.text}`)
+    .join('\n');
+
+  return `Evaluate this completed Taiwanese Mandarin voice tutor dialogue for spaced-repetition (FSRS v5) scoring OF THE TARGET WORD ONLY and return ONLY a JSON object with these exact keys:
+{
+  "target_word_recalled": boolean,
+  "needed_hint": boolean,
+  "target_word_tone_corrected": boolean,
+  "pronunciation_attempts": integer (>=1),
+  "grammar_errors": integer (>=0),
+  "conversation_fluency": "natural" | "good" | "struggled",
+  "notes": "short English note <= 8 words"
+}
+
+Context:
+- Target word: "${target}" (${pinyin}, meaning "${word.english_gloss || ''}")
+- English prompt: "${word.english_prompt || ''}"
+- Reference Mandarin: "${word.mandarin_sentence || word.sample_mandarin || ''}"
+- Explicit UI Peek/Hint button pressed before recall: ${forceNeededHint ? 'YES (must set needed_hint=true, target_word_recalled=false)' : 'NO'}
+
+How your fields map to the 1-4 FSRS score:
+- Score 4 (Easy): target_word_recalled=true, needed_hint=false, target_word_tone_corrected=false, pronunciation_attempts=1, grammar_errors=0, conversation_fluency="natural".
+- Score 3 (Good): target_word_recalled=true, needed_hint=false, AND EITHER 1 tone/pronunciation correction on "${target}" itself (target_word_tone_corrected=true, pronunciation_attempts=2) OR 1 grammar/usage error on "${target}" itself (grammar_errors=1) OR conversation_fluency="good".
+- Score 2 (Hard): target_word_recalled=true, needed_hint=false, AND (pronunciation_attempts>=3 OR grammar_errors>=2 OR conversation_fluency="struggled").
+- Score 1 (Again): target_word_recalled=false OR needed_hint=true.
+
+Grading rules (follow strictly):
+1. ASR HOMOPHONE TOLERANCE:
+   Student ("學生") lines come from speech-to-text ASR and may contain homophones or segmentation quirks (e.g. 妙/秒, 餐館/餐廳, 設一個/是個). Always trust the tutor's ("老師") spoken reaction to judge what the student actually said!
+2. TARGET-WORD TONE / PRONUNCIATION CORRECTION -> MUST SCORE 3 (Good) OR 2 (Hard), NEVER 4 (Easy)!
+   If the tutor explicitly corrected the tone, pitch, or pronunciation of "${target}" itself (or any character inside "${target}" — e.g. telling the student a character in "${target}" is 1st/2nd/3rd/4th tone or asking them to pronounce "${target}" again), you MUST set:
+   - target_word_tone_corrected = true
+   - pronunciation_attempts = 2 (for 1 correction on "${target}" -> Score 3 · Good) or 3+ (for 2+ corrections on "${target}" -> Score 2 · Hard)
+   - conversation_fluency = "good" (or "struggled" if heavy difficulty)
+   NEVER set pronunciation_attempts = 1 or target_word_tone_corrected = false when the tutor corrected the tone or pronunciation of "${target}"!
+3. NON-TARGET CORRECTIONS ONLY -> STILL SCORE 4 (Easy):
+   Both the translation and the follow-up reply include coaching where the tutor fixes OTHER words besides "${target}" (e.g., translating an English word like "download" -> "下載", fixing a measure word, fixing tones on a different word, or smoothing general phrasing).
+   If the student recalled "${target}" cleanly with accurate tones and correct usage of "${target}", then corrections strictly on OTHER words MUST NOT penalize "${target}": set target_word_recalled=true, needed_hint=false, target_word_tone_corrected=false, pronunciation_attempts=1, grammar_errors=0, conversation_fluency="natural".
+4. BENIGN SYNONYM / VARIANT REDIRECT -> NOT A HINT:
+   Because "${target}" is hidden ("•••") on screen, the student may first translate with a valid Mandarin synonym or root variant (e.g. "這樣" for "這樣子", "幸好" for "還好", "平常" for "經常") and the tutor praises it before steering them to "${target}". That is NOT needed_hint=true (set target_word_recalled=true, needed_hint=false). If they then say "${target}" cleanly -> Score 4; if "${target}" itself then needs a tone correction -> target_word_tone_corrected=true, pronunciation_attempts=2 -> Score 3.
+5. TARGET-WORD GRAMMAR ERRORS:
+   Set grammar_errors > 0 ONLY if the student misused or misplaced "${target}" itself (the student is NOT required to repeat "${target}" in the follow-up reply).
+6. NEEDED HINT / FORGOT -> SCORE 1 (Again):
+   Set target_word_recalled=false, needed_hint=true ONLY if the student genuinely did not know Mandarin for "${target}" (asked for a hint/translation for "${target}", surrendered, used an English word FOR "${target}" itself, omitted "${target}" with no valid synonym so the tutor had to supply it, or pressed Peek/Hint before recalling).
+
+Dialogue:
+${dialogueText}`;
 }
 
 const STORAGE_KEYS = {
@@ -568,7 +227,9 @@ export class MandarinTutorApp {
     this.currentIndex = 0;
     this.sessionActive = false;
     this.sessionPaused = false;
-    // Always start each word masked (`Peek Target Word` is strictly per-word so peeking once never forces Score 1 on later words)
+    this.isStartingSession = false;
+    this.deckSummaryText = '';
+    // Always start each word masked (`Peek` is strictly per-word so peeking once never forces Score 1 on later words)
     this.revealTarget = false;
     this.peekedInCurrentWord = false;
     localStorage.removeItem(STORAGE_KEYS.REVEAL_TARGET);
@@ -670,43 +331,27 @@ export class MandarinTutorApp {
   bindDom() {
     this.els = {
       connectionBadge: document.getElementById('connection-badge'),
+      connectionBadgeText: document.getElementById('connection-badge-text'),
       statDue: document.getElementById('stat-due'),
       statNew: document.getElementById('stat-new'),
       statLearned: document.getElementById('stat-learned'),
       statSourceMix: document.getElementById('stat-source-mix'),
 
       drivingStage: document.getElementById('driving-stage'),
-      stageStatusPill: document.getElementById('stage-status-pill'),
       stageProgressText: document.getElementById('stage-progress-text'),
       stageProgressBar: document.getElementById('stage-progress-fill'),
-      activeAudioPill: document.getElementById('active-audio-pill'),
       btnModeMixed: document.getElementById('btn-mode-mixed'),
       btnModeNewOnly: document.getElementById('btn-mode-new-only'),
       englishPromptText: document.getElementById('english-prompt-text'),
-      targetWordBox: document.getElementById('target-word-box'),
       targetHanzi: document.getElementById('target-hanzi'),
       targetPhonetics: document.getElementById('target-phonetics'),
-      targetGloss: document.getElementById('target-gloss'),
-      targetMetaBadge: document.getElementById('target-meta-badge'),
-
-      phaseSteps: [
-        document.getElementById('phase-step-1'),
-        document.getElementById('phase-step-2'),
-        document.getElementById('phase-step-3'),
-        document.getElementById('phase-step-4')
-      ],
 
       voiceOrb: document.getElementById('voice-orb'),
+      voiceOrbTitle: document.getElementById('voice-orb-title'),
       voiceOrbLabel: document.getElementById('voice-orb-label'),
-      liveTranscriptFeed: document.getElementById('live-transcript-feed'),
       lastScoreBanner: document.getElementById('last-score-banner'),
 
-      btnStartDriving: document.getElementById('btn-start-driving'),
-      btnDoneSpeaking: document.getElementById('btn-done-speaking'),
-      btnPauseResume: document.getElementById('btn-pause-resume'),
       btnRepeatPrompt: document.getElementById('btn-repeat-prompt'),
-      btnHint: document.getElementById('btn-ask-hint'),
-      btnSkipWord: document.getElementById('btn-skip-word'),
       btnEndSession: document.getElementById('btn-end-session'),
       btnToggleReveal: document.getElementById('btn-toggle-reveal'),
 
@@ -833,55 +478,45 @@ export class MandarinTutorApp {
       });
     }
 
-    this.els.btnStartDriving.addEventListener('click', () => this.startDrivingSession());
-    if (this.els.btnDoneSpeaking) {
-      this.els.btnDoneSpeaking.addEventListener('click', () => {
-        this.pipeline.finishUserTurnNow('btn');
+    if (this.els.btnRepeatPrompt) {
+      this.els.btnRepeatPrompt.addEventListener('click', () => {
+        this.pipeline.repeatLastTutorPrompt('button');
       });
     }
-    this.els.btnPauseResume.addEventListener('click', () => this.togglePauseSession());
-    this.els.btnRepeatPrompt.addEventListener('click', () => {
-      this.pipeline.repeatLastTutorPrompt('button');
-    });
-    this.els.btnHint.addEventListener('click', () => {
-      this.pipeline.sendTextCommand(
-        '請用簡單、自然慢速的台灣中文給我一點提示，但先不要直接講出整句答案。',
-        { isHint: true, tag: 'ask_hint', statusText: 'Asking tutor for a hint...' }
-      );
-    });
-    this.els.btnSkipWord.addEventListener('click', () => this.skipCurrentWord('manual_skip'));
-    this.els.btnEndSession.addEventListener('click', () => this.stopDrivingSession());
+    if (this.els.btnEndSession) {
+      this.els.btnEndSession.addEventListener('click', () => this.stopDrivingSession());
+    }
 
-    this.els.btnToggleReveal.addEventListener('click', () => {
-      this.revealTarget = !this.revealTarget;
-      if (this.revealTarget && this.sessionActive) {
-        const curWord = this.batch[this.currentIndex];
-        const target = curWord ? String(curWord.traditional || '').trim() : '';
-        const alreadyRecalledInPhase1 =
-          (debugLogger.context.phase || 1) >= 2 ||
-          (target &&
-            Array.isArray(this.pipeline.wordTurns) &&
-            this.pipeline.wordTurns.some((t) => t && t.role === 'user' && String(t.text || '').includes(target)));
-        if (!alreadyRecalledInPhase1) {
-          this.peekedInCurrentWord = true;
+    if (this.els.btnToggleReveal) {
+      this.els.btnToggleReveal.addEventListener('click', () => {
+        if (!this.batch[this.currentIndex]) return;
+        this.revealTarget = !this.revealTarget;
+        if (this.revealTarget && this.sessionActive) {
+          const curWord = this.batch[this.currentIndex];
+          const target = curWord ? String(curWord.traditional || '').trim() : '';
+          const alreadyRecalledInPhase1 =
+            (debugLogger.context.phase || 1) >= 2 ||
+            (target &&
+              Array.isArray(this.pipeline.wordTurns) &&
+              this.pipeline.wordTurns.some((t) => t && t.role === 'user' && String(t.text || '').includes(target)));
+          if (!alreadyRecalledInPhase1) {
+            this.peekedInCurrentWord = true;
+          }
         }
-      }
-      this.renderCurrentWordCard();
-    });
+        this.renderCurrentWordCard();
+      });
+    }
 
-    // Giant eyes-free tap zone on the main orb:
-    // - If disconnected after retries, tapping reconnects the current word in place
-    // - If waiting for user speech OR waiting on a stalled turn commit, tapping advances immediately ("Done Speaking")
-    // - Otherwise starts or pauses/resumes the session
+    // Giant eyes-free voice button — strictly predictable Start / Pause / Resume / Reconnect:
     this.els.voiceOrb.addEventListener('click', () => {
       if (!this.sessionActive) {
-        this.startDrivingSession();
+        if (!this.isStartingSession) {
+          this.startDrivingSession();
+        }
       } else if (!this.sessionPaused && this.pipeline.isDisconnected()) {
         this.pipeline.reconnectCurrentWord().catch((err) => {
           this.showToast(err.message || 'Reconnect failed — tap again when online.', 'error');
         });
-      } else if (!this.sessionPaused && this.pipeline.canForceFinishUserTurn()) {
-        this.pipeline.finishUserTurnNow('orb');
       } else {
         this.togglePauseSession();
       }
@@ -916,11 +551,16 @@ export class MandarinTutorApp {
     };
 
     this.els.btnOpenSettings.addEventListener('click', openSettingsAndEnumerate);
-    if (this.els.activeAudioPill) {
-      this.els.activeAudioPill.addEventListener('click', openSettingsAndEnumerate);
+    if (this.els.connectionBadge) {
+      this.els.connectionBadge.addEventListener('click', openSettingsAndEnumerate);
     }
     this.els.btnCloseSettings.addEventListener('click', () => this.els.drawerSettings.classList.add('hidden'));
-    this.els.btnOpenImport.addEventListener('click', () => this.els.drawerImport.classList.remove('hidden'));
+    if (this.els.btnOpenImport) {
+      this.els.btnOpenImport.addEventListener('click', () => {
+        this.els.drawerSettings.classList.add('hidden');
+        this.els.drawerImport.classList.remove('hidden');
+      });
+    }
     this.els.btnCloseImport.addEventListener('click', () => this.els.drawerImport.classList.add('hidden'));
 
     if (this.els.btnRefreshMics) {
@@ -998,21 +638,6 @@ export class MandarinTutorApp {
         : 'Car BT Media';
     const micLabel = micInfo.label || 'Not initialized';
 
-    if (this.els && this.els.activeAudioPill) {
-      if (micLabel === 'Not initialized') {
-        this.els.activeAudioPill.textContent =
-          micInfo.routingMode === 'voice_comm'
-            ? 'Audio: Phone Speakerphone Only'
-            : micInfo.routingMode === 'bluetooth_hfp'
-            ? 'Audio: Bluetooth Call (HFP Mic)'
-            : 'Audio: Car Bluetooth Media (A2DP)';
-      } else {
-        const shortMic =
-          micLabel.length > 22 ? `${micLabel.slice(0, 21)}…` : micLabel;
-        this.els.activeAudioPill.textContent = `Audio: ${modeLabel} · ${shortMic}`;
-      }
-    }
-
     if (this.els && this.els.activeMicStatusHint) {
       this.els.activeMicStatusHint.textContent =
         micLabel === 'Not initialized'
@@ -1075,8 +700,6 @@ export class MandarinTutorApp {
     debugLogger.setContext({ studyMode: mode });
     const isNewOnly = mode === 'new_only';
     const batchSize = Number(localStorage.getItem(STORAGE_KEYS.BATCH_SIZE) || 20);
-    const newPct = Math.max(0, Math.min(100, Number(localStorage.getItem(STORAGE_KEYS.NEW_RATIO) || 10)));
-    const duePct = Math.max(0, 100 - newPct);
 
     if (this.els?.btnModeMixed) {
       this.els.btnModeMixed.classList.toggle('active', !isNewOnly);
@@ -1091,15 +714,14 @@ export class MandarinTutorApp {
     }
     this._syncNewRatioInputState(mode);
 
-    if (this.els?.btnStartDriving) {
-      this.els.btnStartDriving.textContent = isNewOnly
-        ? `Start New Words Only (${batchSize} Words)`
-        : `Start Driving Session (${batchSize} Words)`;
-    }
     if (!this.sessionActive && this.els?.stageProgressText) {
-      this.els.stageProgressText.textContent = isNewOnly
-        ? `Batch: ${batchSize} words (New Words Only)`
-        : `Batch: ${batchSize} words (${duePct}% Due / ${newPct}% New)`;
+      if (this.deckSummaryText) {
+        this.els.stageProgressText.textContent = this.deckSummaryText;
+      } else {
+        this.els.stageProgressText.textContent = isNewOnly
+          ? `New only · ${batchSize} words`
+          : `Ready · ${batchSize} words`;
+      }
     }
   }
 
@@ -1338,6 +960,17 @@ export class MandarinTutorApp {
     }
   }
 
+  _setConnectionBadge(text, stateClass = 'conn-warn') {
+    if (this.els?.connectionBadge) {
+      this.els.connectionBadge.className = `conn-chip ${stateClass}`;
+    }
+    if (this.els?.connectionBadgeText) {
+      this.els.connectionBadgeText.textContent = text;
+    } else if (this.els?.connectionBadge) {
+      this.els.connectionBadge.textContent = text;
+    }
+  }
+
   async refreshBackendStatus(notify = false) {
     const gasUrl = (localStorage.getItem(STORAGE_KEYS.GAS_URL) || '').trim();
     const secret = (localStorage.getItem(STORAGE_KEYS.SECRET) || '').trim();
@@ -1345,35 +978,39 @@ export class MandarinTutorApp {
 
     if (!gasUrl || !secret) {
       if (directKey) {
-        this.els.connectionBadge.textContent = 'Direct Key Mode (Sample Deck)';
-        this.els.connectionBadge.className = 'badge badge-ready';
+        this._setConnectionBadge('Sample deck', 'conn-ready');
       } else {
-        this.els.connectionBadge.textContent = 'Setup Required — Tap Settings';
-        this.els.connectionBadge.className = 'badge badge-warn';
+        this._setConnectionBadge('Setup required', 'conn-warn');
       }
-      this.els.statDue.textContent = '3';
-      this.els.statNew.textContent = '2';
-      this.els.statLearned.textContent = '3';
-      this.els.statSourceMix.textContent = '5 sample words';
+      if (this.els.statDue) this.els.statDue.textContent = '3';
+      if (this.els.statNew) this.els.statNew.textContent = '2';
+      if (this.els.statLearned) this.els.statLearned.textContent = '3';
+      if (this.els.statSourceMix) this.els.statSourceMix.textContent = '5 sample words';
+      this.deckSummaryText = '5 sample words';
+      this.syncStudyModeUi();
       return;
     }
 
     try {
-      this.els.connectionBadge.textContent = 'Syncing Sheet...';
+      this._setConnectionBadge('Syncing...', 'conn-warn');
       const res = await this.callBackend('ping', {}, { silentOkLog: !notify });
       const s = res.stats || {};
-      this.els.statDue.textContent = String(s.dueCount ?? 0);
-      this.els.statNew.textContent = String(s.newCount ?? 0);
-      this.els.statLearned.textContent = String(s.learnedCount ?? 0);
-      this.els.statSourceMix.textContent = `${s.hanpingCount ?? 0} Hanping · ${s.tocflCount ?? 0} TOCFL`;
-      this.els.connectionBadge.textContent = 'Google Sheet Connected';
-      this.els.connectionBadge.className = 'badge badge-ok';
+      const due = s.dueCount ?? 0;
+      const newCount = s.newCount ?? 0;
+      if (this.els.statDue) this.els.statDue.textContent = String(due);
+      if (this.els.statNew) this.els.statNew.textContent = String(newCount);
+      if (this.els.statLearned) this.els.statLearned.textContent = String(s.learnedCount ?? 0);
+      if (this.els.statSourceMix) {
+        this.els.statSourceMix.textContent = `${s.hanpingCount ?? 0} Hanping · ${s.tocflCount ?? 0} TOCFL`;
+      }
+      this.deckSummaryText = `${due} due · ${newCount} new`;
+      this.syncStudyModeUi();
+      this._setConnectionBadge('Synced', 'conn-ok');
       if (notify) {
-        this.showToast(`Connected! ${s.total || 0} words in Sheet (${s.dueCount || 0} due).`, 'success');
+        this.showToast(`Connected! ${s.total || 0} words in Sheet (${due} due).`, 'success');
       }
     } catch (err) {
-      this.els.connectionBadge.textContent = 'Sheet Auth / URL Error';
-      this.els.connectionBadge.className = 'badge badge-error';
+      this._setConnectionBadge('Sync error', 'conn-error');
       if (notify) {
         this.showToast(err.message, 'error');
       }
@@ -1388,9 +1025,10 @@ export class MandarinTutorApp {
    * 3. Starts Word #1 in a clean Gemini Live WebSocket.
    */
   async startDrivingSession() {
+    if (this.isStartingSession) return;
+    this.isStartingSession = true;
     try {
-      this.els.btnStartDriving.disabled = true;
-      this.handlePipelineState('connecting', 'Initializing microphone & wake lock...');
+      this.handlePipelineState('connecting', 'Starting mic...');
 
       await this.requestWakeLock();
       await this.pipeline.initAudioHardware();
@@ -1406,29 +1044,21 @@ export class MandarinTutorApp {
       this.sessionPaused = false;
       this.currentIndex = 0;
 
-      this.els.btnStartDriving.classList.add('hidden');
-      if (this.els.btnDoneSpeaking) {
-        this.els.btnDoneSpeaking.classList.remove('hidden');
-      }
-      this.els.btnPauseResume.classList.remove('hidden');
-      this.els.btnRepeatPrompt.disabled = false;
-      this.els.btnHint.disabled = false;
-      this.els.btnSkipWord.disabled = false;
-      this.els.btnEndSession.disabled = false;
-      if (this.els.btnBlackoutScreen) {
-        this.els.btnBlackoutScreen.disabled = false;
-      }
+      if (this.els.btnRepeatPrompt) this.els.btnRepeatPrompt.disabled = false;
+      if (this.els.btnEndSession) this.els.btnEndSession.disabled = false;
+      if (this.els.btnBlackoutScreen) this.els.btnBlackoutScreen.disabled = false;
 
       await this.launchCurrentWord();
     } catch (err) {
       this.pipeline.stopMediaSessionAnchor();
       this.pipeline.releaseMicrophone('session_start_error');
-      this.els.btnStartDriving.disabled = false;
-      if (this.els.btnBlackoutScreen) {
-        this.els.btnBlackoutScreen.disabled = true;
-      }
-      this.handlePipelineState('idle', 'Tap Start to begin');
+      if (this.els.btnRepeatPrompt) this.els.btnRepeatPrompt.disabled = true;
+      if (this.els.btnEndSession) this.els.btnEndSession.disabled = true;
+      if (this.els.btnBlackoutScreen) this.els.btnBlackoutScreen.disabled = true;
+      this.handlePipelineState('idle', 'Tap to begin');
       this.showToast(err.message || String(err), 'error');
+    } finally {
+      this.isStartingSession = false;
     }
   }
 
@@ -1599,56 +1229,64 @@ export class MandarinTutorApp {
   renderCurrentWordCard() {
     const word = this.batch[this.currentIndex];
     if (!word) {
-      this.els.englishPromptText.textContent = 'Ready for hands-free Taiwanese Mandarin practice.';
-      this.els.targetHanzi.textContent = 'Ready';
-      this.els.targetPhonetics.textContent = 'Target word hidden until revealed';
-      this.els.targetGloss.textContent = 'Tap Start Driving Session below';
+      if (this.els.englishPromptText) {
+        this.els.englishPromptText.textContent = 'Tap the circle to start hands-free practice.';
+      }
+      if (this.els.btnToggleReveal) {
+        this.els.btnToggleReveal.classList.add('hidden', 'spoiler-masked');
+      }
+      if (this.els.targetHanzi) this.els.targetHanzi.textContent = '•••';
+      if (this.els.targetPhonetics) this.els.targetPhonetics.textContent = 'Tap to peek';
       this.syncStudyModeUi();
-      this.els.stageProgressBar.style.width = '0%';
+      if (this.els.stageProgressBar) this.els.stageProgressBar.style.width = '0%';
       return;
     }
 
     const total = this.batch.length;
     const pos = this.currentIndex + 1;
-    this.els.stageProgressText.textContent = `Word ${pos} of ${total} · ${word.status === 'new' ? 'NEW' : 'REVIEW'}`;
-    this.els.stageProgressBar.style.width = `${Math.round((pos / total) * 100)}%`;
-
-    this.els.englishPromptText.textContent = `"${word.english_prompt}"`;
-
-    const levelTag = word.tocfl_level ? `TOCFL L${word.tocfl_level}` : '';
-    const freqTag = word.spoken_freq ? `Spoken ${word.spoken_freq}/M` : '';
-    this.els.targetMetaBadge.textContent = [word.source?.toUpperCase(), levelTag, freqTag]
-      .filter(Boolean)
-      .join(' · ');
-
-    if (this.revealTarget) {
-      const displayPinyin = numberedPinyinToToneMarks(word.pinyin || '');
-      this.els.targetWordBox.classList.remove('spoiler-masked');
-      this.els.targetHanzi.textContent = word.traditional;
-      this.els.targetPhonetics.textContent = [displayPinyin, word.zhuyin].filter(Boolean).join(' · ');
-      const refMandarin = (word.mandarin_sentence || word.sample_mandarin || '').trim();
-      this.els.targetGloss.textContent = [word.english_gloss, refMandarin ? `Ref: ${refMandarin}` : '']
-        .filter(Boolean)
-        .join(' · ');
-      this.els.btnToggleReveal.textContent = 'Hide Target Word';
-    } else {
-      this.els.targetWordBox.classList.add('spoiler-masked');
-      this.els.targetHanzi.textContent = '•••';
-      this.els.targetPhonetics.textContent = 'Hidden while translating (tap to peek)';
-      this.els.targetGloss.textContent = word.english_gloss ? `Hint: ${word.english_gloss}` : '';
-      this.els.btnToggleReveal.textContent = 'Peek Target Word';
+    if (this.els.stageProgressText) {
+      this.els.stageProgressText.textContent = `Word ${pos} / ${total} · ${word.status === 'new' ? 'NEW' : 'REVIEW'}`;
     }
+    if (this.els.stageProgressBar) {
+      this.els.stageProgressBar.style.width = `${Math.round((pos / total) * 100)}%`;
+    }
+    if (this.els.englishPromptText) {
+      this.els.englishPromptText.textContent = `"${word.english_prompt}"`;
+    }
+
+    if (this.els.btnToggleReveal) {
+      this.els.btnToggleReveal.classList.remove('hidden');
+      if (this.revealTarget) {
+        const displayPinyin = numberedPinyinToToneMarks(word.pinyin || '');
+        this.els.btnToggleReveal.classList.remove('spoiler-masked');
+        if (this.els.targetHanzi) this.els.targetHanzi.textContent = word.traditional;
+        if (this.els.targetPhonetics) {
+          this.els.targetPhonetics.textContent = [displayPinyin, word.english_gloss]
+            .filter(Boolean)
+            .join(' · ');
+        }
+      } else {
+        this.els.btnToggleReveal.classList.add('spoiler-masked');
+        if (this.els.targetHanzi) this.els.targetHanzi.textContent = '•••';
+        if (this.els.targetPhonetics) this.els.targetPhonetics.textContent = 'Tap to peek';
+      }
+    }
+  }
+
+  _renderScorePending(word) {
+    if (!this.els.lastScoreBanner || !word) return;
+    this.els.lastScoreBanner.innerHTML = `<span class="score-strip-muted">Grading ${this.escapeHtml(word.traditional)}…</span>`;
   }
 
   _renderScoreBanner(word, score, intervalDays, notes = '') {
     if (!this.els.lastScoreBanner) return;
-    this.els.lastScoreBanner.classList.remove('hidden');
-    const cleanNotes = notes ? ` · ${this.escapeHtml(notes)}` : '';
     const displayPinyin = numberedPinyinToToneMarks(word.pinyin || '');
+    const pinyinPart = displayPinyin ? ` (${this.escapeHtml(displayPinyin)})` : '';
+    const notePart = notes ? ` · ${this.escapeHtml(notes)}` : '';
     this.els.lastScoreBanner.innerHTML = `
-      <strong>${this.escapeHtml(word.traditional)} (${this.escapeHtml(displayPinyin)})</strong> →
+      <span class="score-strip-word">${this.escapeHtml(word.traditional)}${pinyinPart}</span>
       <span class="score-pill score-${score}">${scoreLabel(score)}</span>
-      <span class="next-due-note">Next review in ${intervalDays}d${cleanNotes}</span>
+      <span class="next-due-note">+${intervalDays}d${notePart}</span>
     `;
   }
 
@@ -1678,9 +1316,9 @@ export class MandarinTutorApp {
       const names = models.map((m) => m.name);
       const ordered = [];
       const preferredMatchers = [
+        /gemini-flash-lite-latest$/i,
         /gemini-2\.5-flash$/i,
         /flash-lite/i,
-        /gemini-2\.5-flash/i,
         /gemini-3(\.\d+)?-flash(-preview)?$/i,
         /flash/i
       ];
@@ -1703,7 +1341,11 @@ export class MandarinTutorApp {
     } finally {
       clearTimeout(timer);
     }
-    return ['models/gemini-2.5-flash', 'models/gemini-3.1-flash-lite-preview', 'models/gemini-3-flash-preview'];
+    return [
+      'models/gemini-flash-lite-latest',
+      'models/gemini-3.1-flash-lite-preview',
+      'models/gemini-3-flash-preview'
+    ];
   }
 
   async _requestGradingJsonFromModel(modelName, apiKey, gradingPrompt, signal, temperature = 0.1) {
@@ -1745,53 +1387,31 @@ export class MandarinTutorApp {
     return JSON.parse(rawJson);
   }
 
-  async gradeWordTranscriptWithFlash(word, wordTurns, fallbackTelemetry, forceNeededHint = false) {
+  async gradeWordTranscriptWithFlash(word, wordTurns, forceNeededHint = false) {
     const apiKey = (this.liveAuth && this.liveAuth.apiKey ? this.liveAuth.apiKey : '').trim();
     if (!apiKey || !Array.isArray(wordTurns) || wordTurns.length === 0) {
-      return fallbackTelemetry;
+      const fallback = createDefaultFallbackTelemetry(
+        !apiKey ? 'Default score (missing API key)' : 'Default score (empty transcript)',
+        forceNeededHint
+      );
+      const fallbackScore = computeDeterministicScore(fallback);
+      debugLogger.log(
+        'warn',
+        'word_graded_fallback',
+        `Defaulted ${word.traditional} -> Score ${fallbackScore} (${scoreLabel(fallbackScore)})`,
+        {
+          finalScore: fallbackScore,
+          rubric: compactRubricSummary(fallback)
+        }
+      );
+      return fallback;
     }
 
     const startMs = performance.now();
     const candidates = (await this._discoverFastGradingCandidates(apiKey)).slice();
 
     try {
-      const dialogueText = wordTurns
-        .filter((t) => t && String(t.text || '').trim())
-        .map((t) => `${t.role === 'tutor' ? '老師' : '學生'}：${t.text}`)
-        .join('\n');
-
-      const gradingPrompt = `Evaluate this completed Taiwanese Mandarin voice tutor dialogue for spaced-repetition (FSRS v5) scoring OF THE TARGET WORD ONLY and return ONLY a JSON object with these exact keys:
-{
-  "target_word_recalled": boolean,
-  "needed_hint": boolean,
-  "pronunciation_attempts": integer (>=1),
-  "grammar_errors": integer (>=0),
-  "conversation_fluency": "natural" | "good" | "struggled",
-  "synonym_redirect_only": boolean,
-  "non_target_corrections_only": boolean,
-  "notes": "short English note <= 8 words"
-}
-
-Grading rules:
-- Target word: "${word.traditional}" (${word.pinyin || ''}, meaning "${word.english_gloss || ''}")
-- English prompt: "${word.english_prompt || ''}"
-- Reference Mandarin: "${word.mandarin_sentence || word.sample_mandarin || ''}"
-- IMPORTANT: The student ("學生") lines come from speech-to-text ASR, which may contain minor homophones or segmentation quirks (e.g. 餐館/餐廳, 設一個/是個, or dropping a trailing neutral-tone suffix). Always trust the tutor's ("老師") spoken reaction! If the tutor immediately praised the student ("說得很好！", etc.) without correcting the target word, set target_word_recalled=true, pronunciation_attempts=1, grammar_errors=0, conversation_fluency="natural".
-- TARGET-WORD-ONLY SCORING RULE (CRITICAL — MUST STILL SCORE 4 / PERFECT):
-  Both the initial translation AND the follow-up question reply include strict native-speaker coaching loops where the tutor corrects ANY non-native phrasing, tone, measure word, or English word anywhere in the student's sentences until the student repeats a clean complete sentence.
-  Grammar corrections, pronunciation/tone corrections, measure-word fixes, sentence-structure coaching, or English-to-Mandarin word translations on OTHER words besides "${word.traditional}" (in EITHER the translation OR the follow-up reply) MUST NOT impact the score for "${word.traditional}"!
-  * If the student recalled "${word.traditional}" on their own in the translation (or after a valid synonym redirect), pronounced "${word.traditional}" with accurate tones, and used "${word.traditional}" grammatically, THEN EVEN IF the tutor corrected tones, pronunciation, phrasing, or translated an English word on OTHER words across one or more retries in the translation or follow-up reply, you MUST set:
-    target_word_recalled=true, needed_hint=false, pronunciation_attempts=1, grammar_errors=0, conversation_fluency="natural", non_target_corrections_only=true!
-- SYNONYM & MORPHOLOGICAL VARIANT RULE (CRITICAL — MUST STILL SCORE 4 / PERFECT, NEVER needed_hint=true!):
-  Because the target word is masked ("•••") on screen while the student hears the English sentence, the student may naturally use a valid Mandarin synonym or root-sharing variant on their first try (e.g. saying "這樣" when the hidden target is "這樣子", "幸好"/"好險" for "還好", or "平常"/"常常" for "經常").
-  To steer the student to today's specific card, the tutor may give a clue (word length, adding "子", saying "提示你一下") or even name "${word.traditional}" while praising their valid synonym ("「這樣」也很自然，不過我們今天要練..."). Because the student ALREADY knew a valid Mandarin translation without surrendering or using English, when they then produce "${word.traditional}" cleanly without target-word tone/grammar errors, you MUST set:
-  target_word_recalled=true, needed_hint=false, pronunciation_attempts=1, grammar_errors=0, conversation_fluency="natural", synonym_redirect_only=true!
-- Only set pronunciation_attempts > 1 if the tutor explicitly corrected wrong tones or mispronunciation ON THE TARGET WORD "${word.traditional}" ITSELF AFTER the student attempted "${word.traditional}".
-- Only set grammar_errors > 0 if the student misused or misplaced THE TARGET WORD "${word.traditional}" ITSELF (or failed to include it in the Phase 1 translation without a valid synonym). Note: the student is NOT required to repeat "${word.traditional}" in their Phase 3 follow-up reply.
-- Set needed_hint=true ONLY if the student genuinely did NOT know Mandarin for "${word.traditional}" in Phase 1 (e.g. explicitly asked for a hint / surrendered, used an English word FOR "${word.traditional}" itself, or omitted "${word.traditional}" without any valid synonym and needed the tutor to supply it).
-
-Dialogue:
-${dialogueText}`;
+      const gradingPrompt = buildAiGradingPrompt(word, wordTurns, forceNeededHint);
 
       let parsed = null;
       let usedModel = candidates[0];
@@ -1803,8 +1423,8 @@ ${dialogueText}`;
         let timedOut = false;
         const modelTimer = setTimeout(() => {
           timedOut = true;
-          modelCtrl.abort(new Error(`grading_timeout_6s (${usedModel})`));
-        }, 6000);
+          modelCtrl.abort(new Error(`grading_timeout_8s (${usedModel})`));
+        }, 8000);
         try {
           parsed = await this._requestGradingJsonFromModel(
             usedModel,
@@ -1838,15 +1458,8 @@ ${dialogueText}`;
         throw lastErr || new Error('All grading models failed');
       }
 
-      const normalized = normalizeAiGradingTelemetry(
-        parsed,
-        wordTurns,
-        fallbackTelemetry,
-        forceNeededHint,
-        word.traditional
-      );
-      const aiScore = computeDeterministicScore(normalized);
-      const rawScore = computeDeterministicScore(parsed);
+      const sanitized = sanitizeAiGradingResult(parsed, forceNeededHint);
+      const aiScore = computeDeterministicScore(sanitized);
 
       debugLogger.log(
         'info',
@@ -1854,18 +1467,26 @@ ${dialogueText}`;
         `Graded ${word.traditional} -> Score ${aiScore} (${scoreLabel(aiScore)}) via ${usedModel.replace(/^models\//, '')} in ${Math.round(performance.now() - startMs)}ms`,
         {
           finalScore: aiScore,
-          ...(rawScore !== aiScore ? { rawAiScore: rawScore, rawAiParsed: parsed } : {}),
-          rubric: compactRubricSummary(normalized)
+          rubric: compactRubricSummary(sanitized)
         }
       );
-      return normalized;
+      return sanitized;
     } catch (err) {
+      const fallback = createDefaultFallbackTelemetry(
+        'Default score (AI grading unavailable)',
+        forceNeededHint
+      );
+      const fallbackScore = computeDeterministicScore(fallback);
       debugLogger.log(
         'warn',
-        'word_graded_heuristic_fallback',
-        `Using local heuristic rubric for ${word.traditional} (${err.message || err})`
+        'word_graded_fallback',
+        `AI grading failed for ${word.traditional} (${err.message || err}); defaulted to Score ${fallbackScore} (${scoreLabel(fallbackScore)})`,
+        {
+          finalScore: fallbackScore,
+          rubric: compactRubricSummary(fallback)
+        }
       );
-      return fallbackTelemetry;
+      return fallback;
     }
   }
 
@@ -1957,12 +1578,12 @@ ${prevBlock}
     return null;
   }
 
-  async persistAndGradeWordReview(word, wordTurns, heuristicTelemetry, forceNeededHint) {
+  async persistAndGradeWordReview(word, wordTurns, forceNeededHint) {
     const practicedPrompt = String(word.english_prompt || '').trim();
     const practicedMandarin = String(word.mandarin_sentence || word.sample_mandarin || '').trim();
 
     const [finalTelemetry, freshPair] = await Promise.all([
-      this.gradeWordTranscriptWithFlash(word, wordTurns, heuristicTelemetry, forceNeededHint),
+      this.gradeWordTranscriptWithFlash(word, wordTurns, forceNeededHint),
       this.generateFreshSentencePair(word)
     ]);
     const finalScore = computeDeterministicScore(finalTelemetry);
@@ -2067,8 +1688,8 @@ ${prevBlock}
 
   /**
    * Called deterministically when the tutor speaks `「好，我們看下一題！」` at the end of Phase 3/4.
-   * 1. Computes an instant 0ms score preview and advances immediately to the next word's clean WebSocket!
-   * 2. Runs background REST JSON transcript grading + Google Sheet FSRS v5 persistence without blocking audio!
+   * Advances immediately to the next word's clean WebSocket while running AI transcript grading
+   * (with Score 3 fallback if AI grading fails) and Sheet persistence in the background.
    */
   async handleWordCompleted(completionPayload = {}) {
     const word = this.batch[this.currentIndex];
@@ -2083,33 +1704,25 @@ ${prevBlock}
     const peeked = Boolean(this.peekedInCurrentWord);
     const forceNeededHint = Boolean(usedHintButton || peeked);
 
-    const initialTelemetry = hasTurnsPayload
-      ? deriveHeuristicTelemetryFromTurns(word, wordTurns, usedHintButton, peeked)
-      : completionPayload;
-
-    const score = computeDeterministicScore(initialTelemetry);
-    const fsrsPreview = computeFsrsV5(word, score, 0.90);
     this.lastScoredWordId = word.id;
 
     debugLogger.log(
       'info',
       'word_completed',
-      `Completed ${word.traditional} -> Instant Score ${score} (${scoreLabel(score)}, +${fsrsPreview.intervalDays}d)`,
+      `Completed ${word.traditional} — queued for AI grading`,
       {
-        score,
-        intervalDays: fsrsPreview.intervalDays,
         turnsCount: wordTurns.length,
-        rubric: compactRubricSummary(initialTelemetry),
+        ...(forceNeededHint ? { forceNeededHint: true } : {}),
         turns: wordTurns.map(
           (t) => `${t.role === 'tutor' ? 'T' : 'U'}:${String(t.text || '').slice(0, 64)}`
         )
       }
     );
 
-    this._renderScoreBanner(word, score, fsrsPreview.intervalDays, initialTelemetry.notes);
+    this._renderScorePending(word);
 
-    // Non-blocking background AI transcript grading + Sheet persistence
-    this.persistAndGradeWordReview(word, wordTurns, initialTelemetry, forceNeededHint).catch(
+    // Non-blocking background AI transcript grading (defaults to Score 3 on failure) + Sheet persistence
+    this.persistAndGradeWordReview(word, wordTurns, forceNeededHint).catch(
       (err) => console.warn('Background grading error:', err)
     );
 
@@ -2159,9 +1772,6 @@ ${prevBlock}
     }
     if (this.sessionPaused) {
       this.sessionPaused = false;
-      if (this.els && this.els.btnPauseResume) {
-        this.els.btnPauseResume.textContent = 'Pause';
-      }
       this.pipeline.startMediaSessionAnchor().catch(() => {});
       this._setMediaSessionPlaybackState('playing');
       this.showToast(`Resuming Word #${this.currentIndex + 1}`, 'info');
@@ -2188,9 +1798,6 @@ ${prevBlock}
     const word = this.batch[this.currentIndex];
     if (this.sessionPaused) {
       this.sessionPaused = false;
-      if (this.els && this.els.btnPauseResume) {
-        this.els.btnPauseResume.textContent = 'Pause';
-      }
       this.pipeline.startMediaSessionAnchor().catch(() => {});
     }
 
@@ -2215,9 +1822,6 @@ ${prevBlock}
   async skipCurrentWord(reason = 'skip') {
     if (this.sessionActive && this.sessionPaused) {
       this.sessionPaused = false;
-      if (this.els && this.els.btnPauseResume) {
-        this.els.btnPauseResume.textContent = 'Pause';
-      }
       this.pipeline.startMediaSessionAnchor().catch(() => {});
     }
 
@@ -2246,10 +1850,8 @@ ${prevBlock}
       this.pipeline.closeCurrentWordSocket();
       this.pipeline.pauseMediaSessionAnchor();
       this._setMediaSessionPlaybackState('paused');
-      this.els.btnPauseResume.textContent = 'Resume Driving';
-      this.handlePipelineState('paused', 'Paused — Tap Orb or Steering Play to Resume');
+      this.handlePipelineState('paused', 'Tap to resume');
     } else {
-      this.els.btnPauseResume.textContent = 'Pause';
       this.pipeline.startMediaSessionAnchor().catch(() => {});
       this._setMediaSessionPlaybackState('playing');
       this.launchCurrentWord();
@@ -2259,6 +1861,8 @@ ${prevBlock}
   stopDrivingSession() {
     this.sessionActive = false;
     this.sessionPaused = false;
+    this.batch = [];
+    this.currentIndex = 0;
     this.exitBlackoutMode(true);
     this.pipeline.closeCurrentWordSocket();
     this.pipeline.stopMediaSessionAnchor();
@@ -2266,47 +1870,59 @@ ${prevBlock}
     this._setMediaSessionPlaybackState('none');
     this.releaseWakeLock();
 
-    this.els.btnStartDriving.disabled = false;
-    this.els.btnStartDriving.classList.remove('hidden');
-    if (this.els.btnDoneSpeaking) {
-      this.els.btnDoneSpeaking.classList.add('hidden');
-    }
-    this.els.btnPauseResume.classList.add('hidden');
-    this.els.btnRepeatPrompt.disabled = true;
-    this.els.btnHint.disabled = true;
-    this.els.btnSkipWord.disabled = true;
-    this.els.btnEndSession.disabled = true;
-    if (this.els.btnBlackoutScreen) {
-      this.els.btnBlackoutScreen.disabled = true;
-    }
+    if (this.els.btnRepeatPrompt) this.els.btnRepeatPrompt.disabled = true;
+    if (this.els.btnEndSession) this.els.btnEndSession.disabled = true;
+    if (this.els.btnBlackoutScreen) this.els.btnBlackoutScreen.disabled = true;
 
-    this.handlePipelineState('idle', 'Session Ended — Tap Start when ready');
+    this.renderCurrentWordCard();
+    this.handlePipelineState('idle', 'Tap to begin');
   }
 
   handlePipelineState(state, statusText) {
-    this.els.stageStatusPill.textContent = statusText;
-    this.els.stageStatusPill.dataset.state = state;
-    this.els.voiceOrb.dataset.state = state;
-    this.els.voiceOrbLabel.textContent = statusText;
-    if (this.els.oledBlackoutStatus) {
-      this.els.oledBlackoutStatus.textContent = statusText;
+    if (this.els.voiceOrb) {
+      this.els.voiceOrb.dataset.state = state;
+      if (state !== 'listening') {
+        this.els.voiceOrb.style.setProperty('--mic-scale', '1');
+      }
     }
 
-    if (this.els.btnDoneSpeaking) {
-      if (state === 'listening') {
-        this.els.btnDoneSpeaking.disabled = false;
-        this.els.btnDoneSpeaking.textContent = '✓ Done Speaking';
-      } else if (state === 'connecting') {
-        const canNudge = this.pipeline && this.pipeline.canForceFinishUserTurn();
-        this.els.btnDoneSpeaking.disabled = !canNudge;
-        this.els.btnDoneSpeaking.textContent = canNudge ? '✓ Send Now' : 'Sending...';
-      } else if (state === 'speaking') {
-        this.els.btnDoneSpeaking.disabled = true;
-        this.els.btnDoneSpeaking.textContent = 'Tutor Speaking...';
-      } else {
-        this.els.btnDoneSpeaking.disabled = state !== 'disconnected';
-        this.els.btnDoneSpeaking.textContent = '✓ Done Speaking';
-      }
+    let orbTitle = 'START';
+    let orbSub = 'Tap to begin';
+
+    if (state === 'idle') {
+      orbTitle = 'START';
+      orbSub = 'Tap to begin';
+    } else if (state === 'paused') {
+      orbTitle = 'PAUSED';
+      orbSub = 'Tap to resume';
+    } else if (state === 'disconnected') {
+      orbTitle = 'OFFLINE';
+      orbSub = 'Tap to reconnect';
+    } else if (state === 'listening') {
+      orbTitle = 'LISTENING';
+      const isSpecialListening =
+        typeof statusText === 'string' &&
+        /feedback|recording|confirm|hearing/i.test(statusText);
+      orbSub = isSpecialListening ? statusText : 'Tap to pause';
+    } else if (state === 'speaking') {
+      orbTitle = 'SPEAKING';
+      orbSub = 'Tap to pause';
+    } else if (state === 'connecting') {
+      orbTitle = this.sessionActive ? 'THINKING' : 'STARTING';
+      orbSub = statusText || 'Connecting...';
+    } else {
+      orbTitle = String(state || 'READY').toUpperCase();
+      orbSub = statusText || '';
+    }
+
+    if (this.els.voiceOrbTitle) {
+      this.els.voiceOrbTitle.textContent = orbTitle;
+    }
+    if (this.els.voiceOrbLabel) {
+      this.els.voiceOrbLabel.textContent = orbSub;
+    }
+    if (this.els.oledBlackoutStatus) {
+      this.els.oledBlackoutStatus.textContent = statusText || orbTitle;
     }
   }
 
@@ -2315,7 +1931,6 @@ ${prevBlock}
       const lastIdx = this.transcriptHistory.length - 1;
       if (lastIdx >= 0 && this.transcriptHistory[lastIdx].role === 'tutor') {
         this.transcriptHistory.pop();
-        this.renderTranscriptFeed();
       }
       return;
     }
@@ -2324,7 +1939,6 @@ ${prevBlock}
       const lastIdx = this.transcriptHistory.length - 1;
       if (lastIdx >= 0 && this.transcriptHistory[lastIdx].role === 'user' && !this.transcriptHistory[lastIdx].finalized) {
         this.transcriptHistory.pop();
-        this.renderTranscriptFeed();
       }
       return;
     }
@@ -2340,7 +1954,6 @@ ${prevBlock}
       for (let i = this.transcriptHistory.length - 1; i >= 0; i--) {
         if (this.transcriptHistory[i].role === 'user') {
           this.transcriptHistory[i].text += text;
-          this.renderTranscriptFeed();
           return;
         }
       }
@@ -2354,12 +1967,9 @@ ${prevBlock}
       if (this.transcriptHistory.length > 6) {
         this.transcriptHistory.shift();
       }
-      this.renderTranscriptFeed();
       return;
     }
 
-    // Strictly show only actual speech (`user` inputTranscription and `tutor` outputTranscription),
-    // never internal model thoughts.
     if (role !== 'user' && role !== 'tutor') return;
     if (!text) return;
 
@@ -2395,40 +2005,19 @@ ${prevBlock}
         this.setPhaseIndicator(3);
       }
     }
-
-    this.renderTranscriptFeed();
   }
 
   renderTranscriptFeed() {
-    const visible = this.transcriptHistory.filter((item) => item.text && item.text.trim());
-    if (visible.length === 0) {
-      this.els.liveTranscriptFeed.innerHTML =
-        '<p class="transcript-placeholder">Hands-free voice transcript will appear here...</p>';
-      return;
-    }
-    this.els.liveTranscriptFeed.innerHTML = visible
-      .map((item) => {
-        const tag = item.role === 'user' ? 'You' : 'Tutor';
-        const cls = item.role === 'user' ? 'turn-user' : 'turn-tutor';
-        const display = item.text.replace(/\s+/g, ' ').trim();
-        return `<div class="transcript-turn ${cls}"><span class="turn-tag">${tag}</span><span class="turn-text">${this.escapeHtml(display)}</span></div>`;
-      })
-      .join('');
-    this.els.liveTranscriptFeed.scrollTop = this.els.liveTranscriptFeed.scrollHeight;
+    // Main driving cockpit is strictly eyes-free without a scrollable transcript box.
   }
 
   setPhaseIndicator(stepNum) {
     debugLogger.setContext({ phase: stepNum });
-    this.els.phaseSteps.forEach((el, idx) => {
-      if (!el) return;
-      const n = idx + 1;
-      el.classList.toggle('active', n === stepNum);
-      el.classList.toggle('done', n < stepNum);
-    });
   }
 
   updateAudioMeter(level) {
-    const scale = 1 + Math.min(0.28, level * 0.35);
+    if (!this.els.voiceOrb) return;
+    const scale = 1 + Math.min(0.14, level * 0.22);
     this.els.voiceOrb.style.setProperty('--mic-scale', scale.toFixed(3));
   }
 
