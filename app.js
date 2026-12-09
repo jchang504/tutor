@@ -14,12 +14,12 @@
  */
 
 import { computeDeterministicScore, computeFsrsV5, scoreLabel } from './fsrs.js';
-import { APP_VERSION, debugLogger, getNetworkSnapshot } from './debug-logger.js?v=37';
+import { APP_VERSION, debugLogger, getNetworkSnapshot } from './debug-logger.js?v=38';
 import {
   ENABLE_USER_ASK_BACK_FLOW,
   GeminiLiveVoicePipeline
-} from './live-audio.js?v=37';
-import { numberedPinyinToToneMarks } from './pinyin-utils.js?v=37';
+} from './live-audio.js?v=38';
+import { numberedPinyinToToneMarks } from './pinyin-utils.js?v=38';
 import { SAMPLE_TAIWAN_BATCH } from './sample-vocab.js';
 
 /**
@@ -736,21 +736,6 @@ export class MandarinTutorApp {
         studyMode: normalized,
         sessionActive: Boolean(this.sessionActive)
       });
-      if (this.sessionActive) {
-        this.showToast(
-          normalized === 'new_only'
-            ? 'Switched to New Words Only — takes effect on next batch (or Stop & Start now).'
-            : 'Switched to Mixed mode — takes effect on next batch (or Stop & Start now).',
-          'info'
-        );
-      } else {
-        this.showToast(
-          normalized === 'new_only'
-            ? 'Study Mode: New Words Only (100% unstudied words).'
-            : 'Study Mode: Mixed (Due reviews + new words).',
-          'success'
-        );
-      }
     }
   }
 
@@ -986,7 +971,7 @@ export class MandarinTutorApp {
       if (this.els.statNew) this.els.statNew.textContent = '2';
       if (this.els.statLearned) this.els.statLearned.textContent = '3';
       if (this.els.statSourceMix) this.els.statSourceMix.textContent = '5 sample words';
-      this.deckSummaryText = '5 sample words';
+      this.deckSummaryText = '3 due · 2 new · 3 learned';
       this.syncStudyModeUi();
       return;
     }
@@ -997,13 +982,14 @@ export class MandarinTutorApp {
       const s = res.stats || {};
       const due = s.dueCount ?? 0;
       const newCount = s.newCount ?? 0;
+      const learned = s.learnedCount ?? 0;
       if (this.els.statDue) this.els.statDue.textContent = String(due);
       if (this.els.statNew) this.els.statNew.textContent = String(newCount);
-      if (this.els.statLearned) this.els.statLearned.textContent = String(s.learnedCount ?? 0);
+      if (this.els.statLearned) this.els.statLearned.textContent = String(learned);
       if (this.els.statSourceMix) {
         this.els.statSourceMix.textContent = `${s.hanpingCount ?? 0} Hanping · ${s.tocflCount ?? 0} TOCFL`;
       }
-      this.deckSummaryText = `${due} due · ${newCount} new`;
+      this.deckSummaryText = `${due} due · ${newCount} new · ${learned} learned`;
       this.syncStudyModeUi();
       this._setConnectionBadge('Synced', 'conn-ok');
       if (notify) {
