@@ -14,12 +14,12 @@
  */
 
 import { computeDeterministicScore, computeFsrsV5, scoreLabel } from './fsrs.js';
-import { APP_VERSION, debugLogger, getNetworkSnapshot } from './debug-logger.js?v=38';
+import { APP_VERSION, debugLogger, getNetworkSnapshot } from './debug-logger.js?v=39';
 import {
   ENABLE_USER_ASK_BACK_FLOW,
   GeminiLiveVoicePipeline
-} from './live-audio.js?v=38';
-import { numberedPinyinToToneMarks } from './pinyin-utils.js?v=38';
+} from './live-audio.js?v=39';
+import { numberedPinyinToToneMarks } from './pinyin-utils.js?v=39';
 import { SAMPLE_TAIWAN_BATCH } from './sample-vocab.js';
 
 /**
@@ -213,6 +213,7 @@ const STORAGE_KEYS = {
   PREFERRED_LIVE_MODEL: 'tw_tutor_preferred_live_model',
   AUDIO_ROUTING_MODE: 'tw_tutor_audio_routing_mode',
   AUDIO_ROUTING_V30_MIGRATED: 'tw_tutor_audio_routing_v30_migrated',
+  AUDIO_ROUTING_V39_MIGRATED: 'tw_tutor_audio_routing_v39_migrated',
   SCREEN_BEHAVIOR: 'tw_tutor_screen_behavior',
   SCREEN_BEHAVIOR_V32_MIGRATED: 'tw_tutor_screen_behavior_v32_migrated',
   MIC_DEVICE_ID: 'tw_tutor_mic_device_id',
@@ -280,20 +281,20 @@ export class MandarinTutorApp {
       }
     });
 
-    // One-time v30 migration: upgrade v29's default `'bluetooth_hfp'` (which caused Android Chrome to
-    // suspend Car BT Audio A2DP and fall back to phone speaker) to `'car_a2dp'`, while preserving any
-    // explicit choice the user saves afterward!
+    // One-time v39 migration: default to `bluetooth_hfp` (car overhead mic / earbuds with hardware
+    // & OS noise cancellation) for optimal driving speech recognition, while preserving `voice_comm`
+    // and any explicit choice the user saves in Settings afterward.
     const rawRouting = localStorage.getItem(STORAGE_KEYS.AUDIO_ROUTING_MODE);
-    const v30Migrated = localStorage.getItem(STORAGE_KEYS.AUDIO_ROUTING_V30_MIGRATED) === '1';
-    let savedRouting = 'car_a2dp';
-    if (!v30Migrated) {
-      savedRouting = rawRouting === 'voice_comm' ? 'voice_comm' : 'car_a2dp';
+    const v39Migrated = localStorage.getItem(STORAGE_KEYS.AUDIO_ROUTING_V39_MIGRATED) === '1';
+    let savedRouting = 'bluetooth_hfp';
+    if (!v39Migrated) {
+      savedRouting = rawRouting === 'voice_comm' ? 'voice_comm' : 'bluetooth_hfp';
       localStorage.setItem(STORAGE_KEYS.AUDIO_ROUTING_MODE, savedRouting);
-      localStorage.setItem(STORAGE_KEYS.AUDIO_ROUTING_V30_MIGRATED, '1');
-    } else if (rawRouting === 'voice_comm' || rawRouting === 'bluetooth_hfp') {
+      localStorage.setItem(STORAGE_KEYS.AUDIO_ROUTING_V39_MIGRATED, '1');
+    } else if (rawRouting === 'voice_comm' || rawRouting === 'car_a2dp' || rawRouting === 'bluetooth_hfp') {
       savedRouting = rawRouting;
     } else {
-      savedRouting = 'car_a2dp';
+      savedRouting = 'bluetooth_hfp';
       if (rawRouting !== savedRouting) {
         localStorage.setItem(STORAGE_KEYS.AUDIO_ROUTING_MODE, savedRouting);
       }
@@ -639,9 +640,15 @@ export class MandarinTutorApp {
     const micLabel = micInfo.label || 'Not initialized';
 
     if (this.els && this.els.activeMicStatusHint) {
+      const idleDesc =
+        micInfo.routingMode === 'car_a2dp'
+          ? 'Plays over Car BT Audio (A2DP) & uses phone mic'
+          : micInfo.routingMode === 'voice_comm'
+          ? 'Uses phone speakerphone & mic with OS noise cancellation'
+          : 'Uses car / earbuds Bluetooth HFP mic with noise cancellation';
       this.els.activeMicStatusHint.textContent =
         micLabel === 'Not initialized'
-          ? `Mode: ${modeLabel} · Plays over Car BT Audio (A2DP) & uses phone mic`
+          ? `Mode: ${modeLabel} · ${idleDesc}`
           : `Active mic: "${micLabel}" (AEC=${Boolean(micInfo.echoCancellation)}, NS=${Boolean(micInfo.noiseSuppression)})`;
     }
 
@@ -753,7 +760,7 @@ export class MandarinTutorApp {
     if (this.els.inputAudioRouting) {
       const savedMode = localStorage.getItem(STORAGE_KEYS.AUDIO_ROUTING_MODE);
       this.els.inputAudioRouting.value =
-        savedMode === 'voice_comm' || savedMode === 'bluetooth_hfp' ? savedMode : 'car_a2dp';
+        savedMode === 'voice_comm' || savedMode === 'car_a2dp' ? savedMode : 'bluetooth_hfp';
     }
     if (this.els.inputScreenBehavior) {
       this.els.inputScreenBehavior.value = this.getScreenBehavior();
@@ -776,11 +783,11 @@ export class MandarinTutorApp {
     const tocflLevel = this.els.inputTocflLevel.value.trim() || '2';
     const voiceName = this.els.inputVoiceName.value.trim() || 'Aoede';
     const preferredLiveModel = this.els.inputLiveModel ? this.els.inputLiveModel.value : 'auto';
-    const rawRoutingVal = this.els.inputAudioRouting ? this.els.inputAudioRouting.value : 'car_a2dp';
+    const rawRoutingVal = this.els.inputAudioRouting ? this.els.inputAudioRouting.value : 'bluetooth_hfp';
     const audioRoutingMode =
-      rawRoutingVal === 'voice_comm' || rawRoutingVal === 'bluetooth_hfp'
+      rawRoutingVal === 'voice_comm' || rawRoutingVal === 'car_a2dp'
         ? rawRoutingVal
-        : 'car_a2dp';
+        : 'bluetooth_hfp';
     const screenBehavior =
       this.els.inputScreenBehavior && this.els.inputScreenBehavior.value === 'allow_screen_off'
         ? 'allow_screen_off'
@@ -802,6 +809,7 @@ export class MandarinTutorApp {
     localStorage.setItem(STORAGE_KEYS.PREFERRED_LIVE_MODEL, preferredLiveModel);
     localStorage.setItem(STORAGE_KEYS.AUDIO_ROUTING_MODE, audioRoutingMode);
     localStorage.setItem(STORAGE_KEYS.AUDIO_ROUTING_V30_MIGRATED, '1');
+    localStorage.setItem(STORAGE_KEYS.AUDIO_ROUTING_V39_MIGRATED, '1');
     localStorage.setItem(STORAGE_KEYS.SCREEN_BEHAVIOR, screenBehavior);
     localStorage.setItem(STORAGE_KEYS.SCREEN_BEHAVIOR_V32_MIGRATED, '1');
     localStorage.setItem(STORAGE_KEYS.MIC_DEVICE_ID, micDeviceId);
@@ -884,7 +892,8 @@ export class MandarinTutorApp {
           'Content-Type': 'text/plain;charset=utf-8'
         },
         body: JSON.stringify(body),
-        redirect: 'follow'
+        redirect: 'follow',
+        ...(options.keepalive ? { keepalive: true } : {})
       });
 
       const durationMs = Math.round(performance.now() - startMs);
@@ -1403,7 +1412,7 @@ export class MandarinTutorApp {
       let usedModel = candidates[0];
       let lastErr = null;
 
-      for (let i = 0; i < Math.min(3, candidates.length); i++) {
+      for (let i = 0; i < Math.min(4, candidates.length); i++) {
         usedModel = candidates[i];
         const modelCtrl = new AbortController();
         let timedOut = false;
@@ -1423,13 +1432,19 @@ export class MandarinTutorApp {
         } catch (errTry) {
           lastErr = errTry;
           if (
-            (errTry.httpStatus === 404 || timedOut) &&
             Array.isArray(this.cachedGradingCandidates) &&
             this.cachedGradingCandidates.length > 1
           ) {
-            this.cachedGradingCandidates = this.cachedGradingCandidates.filter(
-              (m) => m !== usedModel
-            );
+            if (errTry.httpStatus === 404) {
+              // Permanently prune only genuinely missing models (404)
+              this.cachedGradingCandidates = this.cachedGradingCandidates.filter(
+                (m) => m !== usedModel
+              );
+            } else if (timedOut || errTry.httpStatus === 503 || errTry.httpStatus === 429) {
+              // Rotate transiently overloaded/slow models to the back instead of deleting them!
+              const rest = this.cachedGradingCandidates.filter((m) => m !== usedModel);
+              this.cachedGradingCandidates = [...rest, usedModel];
+            }
           }
           // Only stop trying fallback models if the API key itself is unauthorized (401 / 403)
           if (errTry.httpStatus === 401 || errTry.httpStatus === 403) {
@@ -1665,7 +1680,7 @@ ${prevBlock}
               }
             : {})
         },
-        { silentOkLog: true }
+        { silentOkLog: true, keepalive: true }
       )
         .then(() => this.refreshBackendStatus(false))
         .catch((err) => console.warn('Failed to persist review to Sheet:', err));

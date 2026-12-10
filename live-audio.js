@@ -20,8 +20,8 @@
  *    Back (repeat last prompt) & Forward (skip word) controls and screen-off background operation.
  */
 
-import { debugLogger, getNetworkSnapshot } from './debug-logger.js?v=38';
-import { numberedPinyinToToneMarks } from './pinyin-utils.js?v=38';
+import { debugLogger, getNetworkSnapshot } from './debug-logger.js?v=39';
+import { numberedPinyinToToneMarks } from './pinyin-utils.js?v=39';
 
 const LIVE_WS_ENDPOINT =
   'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent';
@@ -43,25 +43,31 @@ export function resolveVoiceNameForModel(requestedVoice = 'Aoede', modelId = '')
 /**
  * Physics-based power-domain & variance-aware VAD thresholds for driving cabins.
  * Acoustic signals add in power (`sqrt(noise^2 + speech^2)`), NOT linearly (`noise * 2.2`).
- * On a steady highway (`noiseFloor=0.040, noiseJitter=0.004`), this triggers cleanly on a normal
- * relaxed speaking voice (~0.058 RMS total) instead of forcing the driver to shout (>0.088 RMS),
- * while automatically raising the margin on bumpy/gusty roads when `noiseJitter` spikes!
+ * Works cleanly for both noise-suppressed Bluetooth HFP mics (`isCarA2dp=false`) and raw A2DP
+ * cabin mics (`isCarA2dp=true`), automatically widening margin when `noiseJitter` spikes on bumps!
  */
 export function computeAdaptiveCarVadThresholds({
   noiseFloor = 0.004,
   noiseJitter = 0.002,
   turnPeakSpeechRms = 0.08,
-  isCarA2dp = true
+  isCarA2dp = false
 } = {}) {
   const nf = Math.max(0.0002, Number(noiseFloor) || 0.004);
   const jitter = Math.max(0.0005, Number(noiseJitter) || 0.002);
   const peak = Math.max(0.03, Number(turnPeakSpeechRms) || 0.08);
 
   if (!isCarA2dp) {
-    return {
-      speechStartThreshold: Math.max(0.020, Math.min(0.045, nf * 3.2)),
-      speechContinueThreshold: Math.max(0.012, Math.min(0.042, Math.max(nf * 2.4, peak * 0.16)))
-    };
+    // Bluetooth HFP / OS noise-suppressed mic: responsive at quiet floors (~0.021)
+    // and smooth power-domain + jitter guard if car HFP AGC raises cabin noise on the highway
+    const minSpeechAdd = 0.020 + Math.min(0.012, nf * 0.30);
+    const powerStart = Math.sqrt(nf * nf + minSpeechAdd * minSpeechAdd);
+    const varStart = nf + Math.max(0.011, jitter * 2.8, nf * 0.35);
+    const speechStartThreshold = Math.max(0.020, Math.min(0.075, Math.max(powerStart, varStart)));
+    const speechContinueThreshold = Math.max(
+      0.012,
+      Math.min(0.060, Math.max(nf + Math.max(0.008, jitter * 2.0, nf * 0.25), peak * 0.16))
+    );
+    return { speechStartThreshold, speechContinueThreshold };
   }
 
   // Power-domain speech addition: preserves responsive ~0.025 threshold when parked/quiet
@@ -781,16 +787,16 @@ export class GeminiLiveVoicePipeline {
     this.mediaAnchorIntentionallyPaused = false;
     this._lastAnchorPosSyncPerfMs = 0;
 
-    // Default Audio Routing: Car Bluetooth Media / Auto (`car_a2dp`, Android MODE_NORMAL / A2DP stereo
-    // to car speakers + phone mic with 90Hz high-pass filter, zero HFP/SCO A2DP suspension!)
-    this.audioRoutingMode = 'car_a2dp'; // 'car_a2dp' | 'bluetooth_hfp' | 'voice_comm'
+    // Default Audio Routing: Bluetooth Call / Car Mic & Earbuds (`bluetooth_hfp`, AEC/NS/AGC=true)
+    // for phone-call-grade car overhead mic / earbud noise cancellation and optimal speech recognition.
+    this.audioRoutingMode = 'bluetooth_hfp'; // 'bluetooth_hfp' | 'car_a2dp' | 'voice_comm'
     this.preferredMicDeviceId = 'auto';
     this.enumeratedAudioInputs = [];
     this.activeMicInfo = {
       label: 'Not initialized',
-      routingMode: 'car_a2dp',
-      echoCancellation: false,
-      noiseSuppression: false
+      routingMode: 'bluetooth_hfp',
+      echoCancellation: true,
+      noiseSuppression: true
     };
 
     this.ws = null;
@@ -936,11 +942,10 @@ export class GeminiLiveVoicePipeline {
   setAudioConfig({ routingMode, preferredDeviceId } = {}) {
     if (routingMode === 'voice_comm') {
       this.audioRoutingMode = 'voice_comm';
-    } else if (routingMode === 'bluetooth_hfp') {
-      this.audioRoutingMode = 'bluetooth_hfp';
-    } else if (routingMode) {
-      // `'car_a2dp'` (and legacy `'media_auto'`) keeps Android in MODE_NORMAL (A2DP stereo BT Audio)
+    } else if (routingMode === 'car_a2dp') {
       this.audioRoutingMode = 'car_a2dp';
+    } else if (routingMode) {
+      this.audioRoutingMode = 'bluetooth_hfp';
     }
     if (typeof preferredDeviceId === 'string' && preferredDeviceId.trim()) {
       this.preferredMicDeviceId = preferredDeviceId.trim();
@@ -951,8 +956,8 @@ export class GeminiLiveVoicePipeline {
 
   _routingModeShortLabel(mode = this.audioRoutingMode) {
     if (mode === 'voice_comm') return 'Phone Speakerphone';
-    if (mode === 'bluetooth_hfp') return 'Bluetooth Call (HFP)';
-    return 'Car BT Media (A2DP)';
+    if (mode === 'car_a2dp') return 'Car BT Media (A2DP)';
+    return 'Bluetooth Call (HFP)';
   }
 
   _isDocumentHidden() {
@@ -1054,15 +1059,16 @@ export class GeminiLiveVoicePipeline {
   }
 
   _buildAudioConstraints(targetDeviceId = null) {
+    const useIdeal =
+      this.audioRoutingMode === 'bluetooth_hfp' && this.preferredMicDeviceId === 'auto';
     const devConstraint =
-      targetDeviceId && targetDeviceId !== 'auto' ? { deviceId: { exact: targetDeviceId } } : {};
+      targetDeviceId && targetDeviceId !== 'auto'
+        ? { deviceId: useIdeal ? { ideal: targetDeviceId } : { exact: targetDeviceId } }
+        : {};
 
     if (this.audioRoutingMode === 'car_a2dp') {
       // Disable ALL THREE WebRTC voice-call flags (`echoCancellation`, `noiseSuppression`, `autoGainControl`)
-      // + select the phone's built-in mic so Android Chrome stays strictly in `AudioManager.MODE_NORMAL` (`STREAM_MUSIC`):
-      // 1. Car stays on `BT Audio` (A2DP stereo speakers + English prompt display + working Back/Forward buttons)
-      //    instead of switching to the HFP "Call in Progress..." screen!
-      // 2. Clean 90Hz high-pass filter + 1.6x linear WebAudio gain keeps phone cabin mic crisp without AGC/SCO.
+      // + select the phone's built-in mic so Android Chrome stays strictly in `AudioManager.MODE_NORMAL` (`STREAM_MUSIC`).
       return {
         ...devConstraint,
         channelCount: 1,
@@ -1380,8 +1386,8 @@ export class GeminiLiveVoicePipeline {
         ? this.preferredMicDeviceId
         : this._pickAutoDeviceIdForMode(preInputs, this.audioRoutingMode);
 
-    // Bluetooth HFP SCO negotiation with car head units routinely takes 3–5s on cold start
-    const micTimeoutMs = this.audioRoutingMode === 'bluetooth_hfp' ? 5500 : 3200;
+    // Bluetooth HFP SCO negotiation with car head units routinely takes 3–6s on cold start
+    const micTimeoutMs = this.audioRoutingMode === 'bluetooth_hfp' ? 6500 : 3200;
 
     let stream = null;
     try {
@@ -1505,31 +1511,25 @@ export class GeminiLiveVoicePipeline {
 
     this.micSourceNode = this.audioCtx.createMediaStreamSource(this.micStream);
     if (this.audioRoutingMode === 'car_a2dp' && typeof this.audioCtx.createBiquadFilter === 'function') {
-      // Speech-band bandpass (240Hz–3800Hz) strips both freeway tire rumble (<240Hz) AND wind/HVAC hiss (>3800Hz)
-      // while preserving Mandarin tones & English speech formants, paired with baseline-adaptive gain!
+      // Gentle 95Hz high-pass strips sub-vocal engine/chassis rumble while preserving male Mandarin
+      // fundamental tone pitch (85–220Hz) AND high-frequency Mandarin consonants (j/q/x/zh/ch/sh at 4–7kHz)!
       const hp = this.audioCtx.createBiquadFilter();
       hp.type = 'highpass';
-      hp.frequency.value = 240;
+      hp.frequency.value = 95;
       hp.Q.value = 0.707;
 
-      const lp = this.audioCtx.createBiquadFilter();
-      lp.type = 'lowpass';
-      lp.frequency.value = 3800;
-      lp.Q.value = 0.707;
-
       this.micSourceNode.connect(hp);
-      hp.connect(lp);
       if (typeof this.audioCtx.createGain === 'function') {
         const mg = this.audioCtx.createGain();
         mg.gain.value = 1.0;
-        lp.connect(mg);
+        hp.connect(mg);
         mg.connect(this.workletNode);
         this.micGainNode = mg;
       } else {
-        lp.connect(this.workletNode);
+        hp.connect(this.workletNode);
       }
       this.micHighpassNode = hp;
-      this.micLowpassNode = lp;
+      this.micLowpassNode = null;
     } else {
       this.micSourceNode.connect(this.workletNode);
     }
@@ -1544,8 +1544,7 @@ export class GeminiLiveVoicePipeline {
         label: trackLabel,
         isBluetooth: Boolean(this.activeMicInfo.isBluetooth),
         routingMode: this.audioRoutingMode,
-        highpassHz: this.micHighpassNode ? 240 : null,
-        lowpassHz: this.micLowpassNode ? 3800 : null,
+        highpassHz: this.micHighpassNode ? 95 : null,
         linearGain: this.micGainNode ? this.micGainNode.gain.value : null,
         preferredMicDeviceId:
           this.preferredMicDeviceId === 'auto'
@@ -1766,7 +1765,7 @@ export class GeminiLiveVoicePipeline {
     const pcm16Base64 = this._downsampleAndEncodePcm16(float32Samples, inputRate, 16000);
 
     const isCarA2dp = this.audioRoutingMode === 'car_a2dp';
-    const maxNoiseCap = isCarA2dp ? 0.12 : 0.03;
+    const maxNoiseCap = isCarA2dp ? 0.12 : 0.05;
 
     const { speechStartThreshold, speechContinueThreshold } = computeAdaptiveCarVadThresholds({
       noiseFloor: this.noiseFloor,
@@ -1863,13 +1862,12 @@ export class GeminiLiveVoicePipeline {
             : 0.92 * this.noiseFloor + 0.08 * rawRms;
         this.noiseFloor = Math.max(0.0002, Math.min(maxNoiseCap, updatedNoise));
 
-        // Smoothly adapt `car_a2dp` pre-gain when idle as driving noise shifts (parked -> city -> highway),
-        // scaling `noiseFloor` and `noiseJitter` proportionally so VAD thresholds stay glitch-free!
+        // Keep unity 1.0x gain in normal `car_a2dp` driving (never boosting into clipping),
+        // only gently attenuating to 0.85x if raw ambient noise exceeds 0.075 RMS.
         if (isCarA2dp && this.micGainNode && now - this._lastAutoGainAdjustMs >= 2500) {
           const curGain = this.micGainNode.gain.value || 1.0;
           const rawAmbient = this.noiseFloor / curGain;
-          const targetGain =
-            rawAmbient < 0.012 ? 1.15 : rawAmbient > 0.075 ? 0.85 : 1.0;
+          const targetGain = rawAmbient > 0.075 ? 0.85 : 1.0;
           if (Math.abs(targetGain - curGain) >= 0.04) {
             const nextGain = Number((curGain + (targetGain - curGain) * 0.5).toFixed(2));
             const ratio = nextGain / curGain;
@@ -5556,8 +5554,14 @@ export class GeminiLiveVoicePipeline {
 
     const bytes = new Uint8Array(samples.length * 2);
     for (let i = 0; i < samples.length; i++) {
-      const s = Math.max(-1, Math.min(1, samples[i]));
-      const int16 = s < 0 ? s * 0x8000 : s * 0x7fff;
+      const raw = samples[i];
+      const abs = Math.abs(raw);
+      // Transparent below 0.85; smooth C1 tanh soft-knee above 0.85 prevents harsh digital clipping on loud syllables
+      const s =
+        abs <= 0.85
+          ? raw
+          : (raw < 0 ? -1 : 1) * (0.85 + 0.14 * Math.tanh((abs - 0.85) / 0.14));
+      const int16 = s < 0 ? Math.round(s * 0x8000) : Math.round(s * 0x7fff);
       bytes[i * 2] = int16 & 0xff;
       bytes[i * 2 + 1] = (int16 >> 8) & 0xff;
     }

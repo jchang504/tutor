@@ -14,7 +14,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;700&family=Noto+Sans+TC:wght@500;700&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./index.css?v=38" />
+  <link rel="stylesheet" href="./index.css?v=39" />
 </head>
 <body>
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
@@ -217,12 +217,12 @@
         <div class="field-group">
           <label for="input-audio-routing">Audio Routing Mode</label>
           <select id="input-audio-routing">
-            <option value="car_a2dp" selected>Car Bluetooth Media / Auto (Recommended — Car Speakers + Phone Mic)</option>
-            <option value="bluetooth_hfp">Bluetooth Call / Earbuds (HFP Mic — For Earbuds with Phone in Pocket)</option>
+            <option value="bluetooth_hfp" selected>Bluetooth Call / Car Mic &amp; Earbuds (HFP — Recommended for Best Speech Recognition)</option>
+            <option value="car_a2dp">Car Bluetooth Media (A2DP — Car Screen Controls + Phone Mic)</option>
             <option value="voice_comm">Phone Speakerphone Only (Ignore Bluetooth)</option>
           </select>
           <span class="field-hint">
-            <strong>Car Bluetooth Media (A2DP)</strong> explicitly picks your phone's built-in mic (<code>AEC=false, NS=false, AGC=false</code>) so your car stays on <strong>BT Audio</strong> stereo speakers with the English prompt &amp; Back/Forward buttons instead of switching to "Call in Progress...". If your car still triggers Phone Call mode, temporarily toggle off <strong>Phone calls</strong> under your car's Bluetooth settings on Pixel (keeping <strong>Media audio</strong> on).
+            <strong>Bluetooth Call (HFP)</strong> uses your car's built-in overhead mic or earbuds mic with full hardware &amp; OS noise cancellation (<code>AEC=true, NS=true, AGC=true</code>) for the best driving speech recognition. Switch to <strong>Car Bluetooth Media (A2DP)</strong> only if you prefer car media screen controls over noise cancellation.
           </span>
         </div>
 
@@ -469,7 +469,7 @@
     </div>
   </div>
 
-  <script type="module" src="./app.js?v=38"></script>
+  <script type="module" src="./app.js?v=39"></script>
   <script>
     if ('serviceWorker' in navigator) {
       let refreshing = false;
@@ -481,7 +481,7 @@
         }
       });
       window.addEventListener('load', () => {
-        navigator.serviceWorker.register('./sw.js?v=38').then((reg) => {
+        navigator.serviceWorker.register('./sw.js?v=39').then((reg) => {
           reg.update().catch(() => {});
         }).catch(() => {});
       });
