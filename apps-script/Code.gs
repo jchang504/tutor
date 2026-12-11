@@ -529,17 +529,16 @@ function handleGetBatch_(body) {
     }
   });
 
-  // Sort due reviews by most overdue first
+  // Sort due reviews by oldest due_date first (most overdue first)
   duePool.sort(function(a, b) {
     const da = a.due_date ? new Date(a.due_date).getTime() : 0;
     const db = b.due_date ? new Date(b.due_date).getTime() : 0;
     return da - db;
   });
 
-  // Sort new TOCFL words by spoken frequency descending
-  newTocflPool.sort(function(a, b) {
-    return (Number(b.spoken_freq) || 0) - (Number(a.spoken_freq) || 0);
-  });
+  // Shuffle new words randomly so words added around the same time don't cluster together
+  shuffleArray_(newHanpingPool);
+  shuffleArray_(newTocflPool);
 
   const studyMode =
     String(body.studyMode || '').toLowerCase() === 'new_only' || newRatio >= 1
@@ -561,21 +560,23 @@ function handleGetBatch_(body) {
     const pullRes = supplementFromTocflInternal_(tocflLevel, Math.max(deficit, 25));
     autoSupplemented = pullRes.addedCount;
     vocab = readAllVocab_();
-    combinedNewPool = [];
+    const refreshedHanping = [];
+    const refreshedTocfl = [];
     vocab.forEach(function(w) {
       const status = String(w.status || 'new').toLowerCase();
+      if (status === 'flagged') return;
       if (status === 'new' || !w.reps || Number(w.reps) === 0) {
-        combinedNewPool.push(w);
+        const src = String(w.source).toLowerCase();
+        if (src === 'hanping' || src === 'ankidroid') {
+          refreshedHanping.push(w);
+        } else {
+          refreshedTocfl.push(w);
+        }
       }
     });
-    combinedNewPool.sort(function(a, b) {
-      const srcA = String(a.source).toLowerCase();
-      const srcB = String(b.source).toLowerCase();
-      const sa = (srcA === 'hanping' || srcA === 'ankidroid') ? 1 : 0;
-      const sb = (srcB === 'hanping' || srcB === 'ankidroid') ? 1 : 0;
-      if (sa !== sb) return sb - sa;
-      return (Number(b.spoken_freq) || 0) - (Number(a.spoken_freq) || 0);
-    });
+    shuffleArray_(refreshedHanping);
+    shuffleArray_(refreshedTocfl);
+    combinedNewPool = refreshedHanping.concat(refreshedTocfl);
   }
 
   const selectedNew = combinedNewPool.slice(0, neededNewCount);
@@ -639,6 +640,19 @@ function handleGetBatch_(body) {
     liveAuth: liveAuth,
     settings: settings
   };
+}
+
+/**
+ * In-place Fisher-Yates shuffle for unbiased random selection of new vocabulary words.
+ */
+function shuffleArray_(arr) {
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    const tmp = arr[i];
+    arr[i] = arr[j];
+    arr[j] = tmp;
+  }
+  return arr;
 }
 
 /**
