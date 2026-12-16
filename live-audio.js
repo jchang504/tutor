@@ -20,8 +20,8 @@
  *    Back (repeat last prompt) & Forward (skip word) controls and screen-off background operation.
  */
 
-import { debugLogger, getNetworkSnapshot } from './debug-logger.js?v=39';
-import { numberedPinyinToToneMarks } from './pinyin-utils.js?v=39';
+import { debugLogger, getNetworkSnapshot } from './debug-logger.js?v=40';
+import { describePinyinTonesZh, numberedPinyinToToneMarks } from './pinyin-utils.js?v=40';
 
 const LIVE_WS_ENDPOINT =
   'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent';
@@ -696,17 +696,27 @@ export function buildWordSystemInstruction(
      - **絕對禁止在結尾追問任何問題（極重要）**：每題練習你最多只問階段二的**那一個**延伸問題！在準備說「好，我們看下一題！」之前的那句回應，**絕對不可以是問句或反問句**（嚴禁出現「嗎？／呢？／對不對？／是不是？／什麼／哪裡／為什麼」等任何疑問語氣），以免讓學生誤以為還要繼續回答問題卻馬上被切到下一題！
      - （注意：在階段一「翻譯句子整句完全正確」與階段三「延伸問題的回答整句完全正確」都完成之前，絕對不可以提前說出「我們看下一題」；一說出「好，我們看下一題！」系統就會自動計分並切換到下一個單字！）`;
 
+  const targetToneBreakdown = describePinyinTonesZh(word.traditional, word.pinyin);
+  const targetToneLine = targetToneBreakdown
+    ? `\n- 目標詞逐字聲調（唯一正確標準）：${targetToneBreakdown}`
+    : '';
+
   return `你是一位專業、親切、有耐心且聽力極敏銳的台灣華語（Taiwanese Mandarin）口語家教。學生正在進行全免持（hands-free）口說練習。
 
 【語速與難度原則（極重要）】
 1. **中文請用對學習者說話的自然慢速**：當你說台灣華語（中文）時，請放慢語速，就像面對華語學習者說話一樣，發音清楚、語調自然流暢。請保持正常的句子連貫感，不要刻意一字一頓或在詞與詞之間做不自然的停頓。
 2. **英文題目保持正常語速**：朗讀預先產生的「英文句子（Pre-Generated English Sentence）」時，請維持正常的自然英文語速。
 3. **全程使用與目標詞同等級的簡單日常詞彙**：你對學生說的所有中文回饋與延伸問題，請使用簡單、日常的基礎生活詞彙（TOCFL 1～2 級初級詞彙），句子簡短自然（每次 1～2 句短句），避免艱深詞彙、成語或複雜長句。
-4. 除了朗讀指定的英文題目（或指出學生剛才夾雜的某個英文單字中文怎麼說）之外，全程請使用自然的台灣華語（繁體中文、台灣日常用語，例如「聲調、一聲/二聲/三聲/四聲、餐廳、計程車、公車、早上/晚上」）與學生對話。
+4. 除了朗讀指定的英文題目（或指出學生剛才夾雜的某個英文單字中文怎麼說）之外，全程請使用自然的台灣華語（繁體中文、台灣日常用語，例如「餐廳、計程車、公車、早上/晚上」）與學生對話。
+
+【發音與聲調糾正鐵律（極重要 — 嚴禁報錯幾聲！）】
+1. **一律以「清楚慢速的語音示範」為主，不要自己口頭猜測或報出「一聲／二聲／三聲／四聲／都是幾聲」**：
+   - 當你糾正**任何非目標詞**（例如「工作」、「機會」等未標註逐字聲調的詞）的聲調或發音時，**嚴禁口頭說出它是幾聲或「都是幾聲」**！請直接用標準、清楚、略慢的台灣華語把那個詞示範唸 1～2 次讓學生模仿跟讀（例如：「『工作』的發音可以再準一點，聽我唸：『工作』、『工作』，請你跟著唸並把整句再說一次！」）。
+2. **只有糾正本題目標詞「${word.traditional}」時**，若下方有提供「目標詞逐字聲調（唯一正確標準）」，才可**逐字嚴格照著上面的標註**說明（絕不可把兩個不同聲調的字說成「都是幾聲」），並務必搭配清楚慢速的語音示範讓學生跟讀；若未提供逐字聲調，也請只用語音示範，不要報出幾聲。
 
 【本題預先產生的對照句子與目標詞彙（內部資訊，在學生成功說出前請勿直接洩漏讀音）】
 - 目標詞（繁體）：${word.traditional}
-- 拼音 / 注音：${numberedPinyinToToneMarks(word.pinyin || '')} ${word.zhuyin ? '(' + word.zhuyin + ')' : ''}
+- 拼音 / 注音：${numberedPinyinToToneMarks(word.pinyin || '')} ${word.zhuyin ? '(' + word.zhuyin + ')' : ''}${targetToneLine}
 - 英文詞義：${word.english_gloss || ''}
 - 預先產生的自然台灣華語原句（Pre-Generated Mandarin Reference）：「${referenceMandarin}」
 - 由上述中文原句翻譯出的英文題目（Pre-Generated English Sentence）："${word.english_prompt}"
@@ -1915,7 +1925,7 @@ export class GeminiLiveVoicePipeline {
 
       if (
         (this.feedbackMode === 'confirming' && this.currentTurnPcmChunks.length >= 65) ||
-        (this.feedbackMode === 'dictating' && this.currentTurnPcmChunks.length >= 380)
+        (this.feedbackMode === 'dictating' && this.currentTurnPcmChunks.length >= 580)
       ) {
         this.commitUserSpeechTurn(`feedback_max_duration_${this.feedbackMode}`);
         return;
@@ -2066,7 +2076,7 @@ export class GeminiLiveVoicePipeline {
       return;
     }
     // Cap buffered utterance at 450 chunks (45s) during feedback dictation, 300 chunks (30s) during normal tutoring
-    const maxChunks = this.feedbackMode === 'dictating' ? 450 : 300;
+    const maxChunks = this.feedbackMode === 'dictating' ? 620 : 300;
     if (this.currentTurnPcmChunks.length < maxChunks) {
       this.currentTurnPcmChunks.push(pcm16Base64);
     }
@@ -4440,7 +4450,7 @@ export class GeminiLiveVoicePipeline {
       minFloorRms: this.audioRoutingMode === 'car_a2dp' ? 0.022 : 0.014,
       peakRatio: 0.18,
       keepTailChunks: 3,
-      maxChunks: mode === 'confirming' ? 65 : 380
+      maxChunks: mode === 'confirming' ? 65 : 580
     });
     const wavBase64 = encodePcm16ChunksToWavBase64(trimmedChunks, 16000);
     if (!wavBase64) {

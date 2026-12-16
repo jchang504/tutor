@@ -113,3 +113,56 @@ export function hasNumberedPinyin(input = '') {
   if (!/[0-5]/.test(raw)) return false;
   return numberedPinyinToToneMarks(raw) !== raw;
 }
+
+const CHAR_TO_TONE_NUM = new Map();
+for (const table of [...Object.values(TONE_VOWEL_MAP), ...Object.values(NASAL_TONE_MAP)]) {
+  table.forEach((ch, idx) => {
+    if (ch) CHAR_TO_TONE_NUM.set(ch, idx + 1);
+  });
+}
+
+const TONE_NUM_TO_ZH = {
+  1: '一聲',
+  2: '二聲',
+  3: '三聲',
+  4: '四聲',
+  5: '輕聲'
+};
+
+/**
+ * Derives an exact, deterministic per-character Mandarin tone description from `traditional` + `pinyin`
+ * (e.g. `('成功', 'chéng gōng') -> '「成」二聲、「功」一聲'`, `('工作', 'gong1 zuo4') -> '「工」一聲、「作」四聲'`).
+ * Returns `''` if syllable count does not cleanly match the Hanzi character count (never guesses).
+ */
+export function describePinyinTonesZh(traditional = '', pinyin = '') {
+  const chars = Array.from(String(traditional || '')).filter((c) => /[\u4e00-\u9fff]/.test(c));
+  if (chars.length === 0) return '';
+
+  const primaryReading = String(pinyin || '')
+    .split(/[/•;,，、]/)[0]
+    .trim();
+  if (!primaryReading) return '';
+
+  const marked = numberedPinyinToToneMarks(primaryReading).normalize('NFC');
+  const syllables = marked
+    .replace(/['’\-]/g, ' ')
+    .split(/\s+/)
+    .map((s) => s.replace(/[^a-zA-ZüÜāáǎàēéěèīíǐìōóǒòūúǔùǖǘǚǜĀÁǍÀĒÉĚÈĪÍǏÌŌÓǑÒŪÚǓÙǕǗǙǛḿḾńňǹŃŇǸ]/g, ''))
+    .filter(Boolean);
+
+  if (syllables.length !== chars.length) return '';
+
+  const parts = [];
+  for (let i = 0; i < chars.length; i++) {
+    let toneNum = 5;
+    for (const ch of syllables[i]) {
+      const found = CHAR_TO_TONE_NUM.get(ch);
+      if (found) {
+        toneNum = found;
+        break;
+      }
+    }
+    parts.push(`「${chars[i]}」${TONE_NUM_TO_ZH[toneNum]}`);
+  }
+  return parts.join('、');
+}
