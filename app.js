@@ -14,12 +14,12 @@
  */
 
 import { computeDeterministicScore, computeFsrsV5, scoreLabel } from './fsrs.js';
-import { APP_VERSION, debugLogger, getNetworkSnapshot } from './debug-logger.js?v=41';
+import { APP_VERSION, debugLogger, getNetworkSnapshot } from './debug-logger.js?v=42';
 import {
   ENABLE_USER_ASK_BACK_FLOW,
   GeminiLiveVoicePipeline
-} from './live-audio.js?v=41';
-import { numberedPinyinToToneMarks } from './pinyin-utils.js?v=41';
+} from './live-audio.js?v=42';
+import { numberedPinyinToToneMarks } from './pinyin-utils.js?v=42';
 import { SAMPLE_TAIWAN_BATCH } from './sample-vocab.js';
 
 /**
@@ -843,6 +843,9 @@ export class MandarinTutorApp {
     this.liveAuth.preferredLiveModel = preferredLiveModel;
     if (directKey) {
       this.liveAuth.apiKey = directKey;
+    }
+    if (this.pipeline) {
+      this.pipeline.discardPrewarmedSocket('settings_saved');
     }
 
     debugLogger.log('info', 'settings_saved', 'Updated tutor settings', {

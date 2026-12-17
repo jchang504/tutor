@@ -14,7 +14,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;700&family=Noto+Sans+TC:wght@500;700&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./index.css?v=41" />
+  <link rel="stylesheet" href="./index.css?v=42" />
 </head>
 <body>
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
@@ -204,9 +204,10 @@
         <div class="field-group">
           <label for="input-live-model">Gemini Live Voice Model</label>
           <select id="input-live-model">
-            <option value="auto" selected>Auto (2.5 Native Audio [No-Think] &rarr; 3.1 Flash Live &rarr; 3.8 Live)</option>
+            <option value="auto" selected>Auto (2.5 Native Audio &rarr; 4 Live &rarr; 3.1 Flash Live &rarr; 3.8 Live)</option>
+            <option value="models/gemini-4-live">Gemini 4 Live (Fastest GA · 0.39s TTFA)</option>
+            <option value="models/gemini-3.8-live">Gemini 3.8 Live (GA)</option>
             <option value="models/gemini-3.1-flash-live-preview">Gemini 3.1 Flash Live Preview</option>
-            <option value="models/gemini-3.8-live">Gemini 3.8 Live (GA Low-Latency)</option>
             <option value="models/gemini-2.5-flash-native-audio-preview-12-2025">Gemini 2.5 Native Audio (Thinking Disabled)</option>
           </select>
           <span class="field-hint">Auto disables thinking loops on 2.5 Native Audio and automatically rotates models if a server disconnect occurs.</span>
@@ -469,7 +470,7 @@
     </div>
   </div>
 
-  <script type="module" src="./app.js?v=41"></script>
+  <script type="module" src="./app.js?v=42"></script>
   <script>
     if ('serviceWorker' in navigator) {
       let refreshing = false;
@@ -481,7 +482,7 @@
         }
       });
       window.addEventListener('load', () => {
-        navigator.serviceWorker.register('./sw.js?v=41').then((reg) => {
+        navigator.serviceWorker.register('./sw.js?v=42').then((reg) => {
           reg.update().catch(() => {});
         }).catch(() => {});
       });

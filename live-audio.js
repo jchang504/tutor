@@ -20,8 +20,8 @@
  *    Back (repeat last prompt) & Forward (skip word) controls and screen-off background operation.
  */
 
-import { debugLogger, getNetworkSnapshot } from './debug-logger.js?v=41';
-import { describePinyinTonesZh, numberedPinyinToToneMarks } from './pinyin-utils.js?v=41';
+import { debugLogger, getNetworkSnapshot } from './debug-logger.js?v=42';
+import { describePinyinTonesZh, numberedPinyinToToneMarks } from './pinyin-utils.js?v=42';
 
 const LIVE_WS_ENDPOINT =
   'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent';
@@ -3297,6 +3297,7 @@ export class GeminiLiveVoicePipeline {
     const rawCandidates = [
       preferred,
       'models/gemini-2.5-flash-native-audio-preview-12-2025',
+      'models/gemini-4-live',
       'models/gemini-3.1-flash-live-preview',
       'models/gemini-3.8-live',
       'models/gemini-2.5-flash-native-audio-latest',

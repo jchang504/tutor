@@ -11,7 +11,7 @@
  *   Markdown diagnostic bundle (`<18KB`) for 1-tap sharing with Gemini.
  */
 
-export const APP_VERSION = 'v41';
+export const APP_VERSION = 'v42';
 const LOG_STORAGE_KEY = 'tw_tutor_debug_logs_v1';
 const LOG_VERSION_KEY = 'tw_tutor_debug_logs_version_v1';
 const MAX_LOG_ENTRIES = 400;
@@ -88,6 +88,7 @@ function shortModelTag(model = '') {
   if (clean === 'gemini-2.5-flash-native-audio-latest') return '2.5-native-latest';
   if (clean === 'gemini-3.1-flash-live-preview') return '3.1-flash-live';
   if (clean === 'gemini-3.8-live') return '3.8-live';
+  if (clean === 'gemini-4-live') return '4-live';
   return clean.replace(/^gemini-/, '');
 }
 
