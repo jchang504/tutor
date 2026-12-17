@@ -14,12 +14,12 @@
  */
 
 import { computeDeterministicScore, computeFsrsV5, scoreLabel } from './fsrs.js';
-import { APP_VERSION, debugLogger, getNetworkSnapshot } from './debug-logger.js?v=40';
+import { APP_VERSION, debugLogger, getNetworkSnapshot } from './debug-logger.js?v=41';
 import {
   ENABLE_USER_ASK_BACK_FLOW,
   GeminiLiveVoicePipeline
-} from './live-audio.js?v=40';
-import { numberedPinyinToToneMarks } from './pinyin-utils.js?v=40';
+} from './live-audio.js?v=41';
+import { numberedPinyinToToneMarks } from './pinyin-utils.js?v=41';
 import { SAMPLE_TAIWAN_BATCH } from './sample-vocab.js';
 
 /**
@@ -739,6 +739,9 @@ export class MandarinTutorApp {
     this.syncStudyModeUi();
 
     if (fromUser && normalized !== prev) {
+      if (this.pipeline) {
+        this.pipeline.discardPrewarmedSocket('study_mode_changed');
+      }
       debugLogger.log('info', 'study_mode_changed', `Switched study mode to ${normalized}`, {
         studyMode: normalized,
         sessionActive: Boolean(this.sessionActive)
@@ -1732,7 +1735,7 @@ ${prevBlock}
       if (this.sessionActive && !this.sessionPaused) {
         this.launchCurrentWord();
       }
-    }, 320);
+    }, 40);
   }
 
   /**
@@ -1848,6 +1851,7 @@ ${prevBlock}
     this.sessionPaused = forcePause !== null ? forcePause : !this.sessionPaused;
 
     if (this.sessionPaused) {
+      this.pipeline.discardPrewarmedSocket('paused');
       this.pipeline.closeCurrentWordSocket();
       this.pipeline.pauseMediaSessionAnchor();
       this._setMediaSessionPlaybackState('paused');
@@ -1865,6 +1869,7 @@ ${prevBlock}
     this.batch = [];
     this.currentIndex = 0;
     this.exitBlackoutMode(true);
+    this.pipeline.discardPrewarmedSocket('session_end');
     this.pipeline.closeCurrentWordSocket();
     this.pipeline.stopMediaSessionAnchor();
     this.pipeline.releaseMicrophone('session_end');
@@ -2014,6 +2019,17 @@ ${prevBlock}
 
   setPhaseIndicator(stepNum) {
     debugLogger.setContext({ phase: stepNum });
+    if (stepNum === 2 || stepNum === 3) {
+      this.prewarmUpcomingWord();
+    }
+  }
+
+  prewarmUpcomingWord() {
+    if (!this.sessionActive || this.sessionPaused || !this.pipeline || !this.liveAuth) return;
+    if (!Array.isArray(this.batch)) return;
+    const nextWord = this.batch[this.currentIndex + 1];
+    if (!nextWord) return;
+    this.pipeline.prewarmNextWord(nextWord, this.liveAuth);
   }
 
   updateAudioMeter(level) {

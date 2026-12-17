@@ -20,8 +20,8 @@
  *    Back (repeat last prompt) & Forward (skip word) controls and screen-off background operation.
  */
 
-import { debugLogger, getNetworkSnapshot } from './debug-logger.js?v=40';
-import { describePinyinTonesZh, numberedPinyinToToneMarks } from './pinyin-utils.js?v=40';
+import { debugLogger, getNetworkSnapshot } from './debug-logger.js?v=41';
+import { describePinyinTonesZh, numberedPinyinToToneMarks } from './pinyin-utils.js?v=41';
 
 const LIVE_WS_ENDPOINT =
   'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent';
@@ -147,11 +147,11 @@ export function encodePcm16ChunksToWavBase64(base64Chunks = [], sampleRate = 160
  */
 export function trimTrailingSilencePcmChunks(
   base64Chunks = [],
-  { minFloorRms = 0.018, peakRatio = 0.18, keepTailChunks = 3, maxChunks = 380 } = {}
+  { minFloorRms = 0.018, peakRatio = 0.18, keepTailChunks = 6, maxChunks = 760 } = {}
 ) {
   if (!Array.isArray(base64Chunks) || base64Chunks.length === 0) return [];
   const capped = base64Chunks.length > maxChunks ? base64Chunks.slice(0, maxChunks) : base64Chunks;
-  if (capped.length <= keepTailChunks + 2) return capped;
+  if (capped.length <= keepTailChunks + 4) return capped;
 
   const rmsList = new Array(capped.length);
   let maxRms = 0;
@@ -189,7 +189,7 @@ export function trimTrailingSilencePcmChunks(
 
   // Estimate clip's ambient road-noise floor from the 25th percentile of non-zero chunks
   const nonZero = rmsList.filter((r) => r > 0.0005).sort((a, b) => a - b);
-  const p25Rms = nonZero.length >= 6 ? nonZero[Math.floor(nonZero.length * 0.25)] : 0;
+  const p25Rms = nonZero.length >= 12 ? nonZero[Math.floor(nonZero.length * 0.25)] : 0;
   const cutoffRms = Math.max(minFloorRms, p25Rms + Math.max(0.012, p25Rms * 0.35), maxRms * peakRatio);
   let lastVoiced = -1;
   for (let i = rmsList.length - 1; i >= 0; i--) {
@@ -199,14 +199,15 @@ export function trimTrailingSilencePcmChunks(
     }
   }
   if (lastVoiced < 0) {
-    return capped.slice(0, Math.min(capped.length, 15));
+    return capped.slice(0, Math.min(capped.length, 30));
   }
   const endIdx = Math.min(capped.length, lastVoiced + 1 + keepTailChunks);
-  return capped.slice(0, Math.max(Math.min(capped.length, 4), endIdx));
+  return capped.slice(0, Math.max(Math.min(capped.length, 8), endIdx));
 }
 
-// 1600 samples @ 16kHz (3200 zero bytes) = exact 100ms frame of pure digital silence
-const ZERO_PCM16_100MS_BASE64 = btoa('\0'.repeat(3200));
+// 800 samples @ 16kHz (1600 zero bytes) = exact 50ms frame of pure digital silence
+const PCM_CHUNK_MS = 50;
+const ZERO_PCM16_FRAME_BASE64 = btoa('\0'.repeat(1600));
 
 /**
  * Generates an in-memory 16-bit mono PCM WAV buffer (`durationSec >= 5` seconds for Chromium Android
@@ -266,8 +267,8 @@ const WORKLET_CODE = `
 class PcmRecorderProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
-    // 2400 samples @ 24kHz = exact 100ms -> 1600 samples (3200 bytes) @ 16kHz PCM
-    this.bufferSize = 2400;
+    // 1200 samples @ 24kHz = exact 50ms -> 800 samples (1600 bytes) @ 16kHz PCM
+    this.bufferSize = 1200;
     this.buffer = new Float32Array(this.bufferSize);
     this.idx = 0;
   }
@@ -539,10 +540,9 @@ export function hasCompletedReplyAndQuestionBack(transcript = '', speechSegments
 
 /**
  * Intelligent context- and sentence-completeness-aware post-speech silence calculator:
- * - Waits patiently (~2500–2600ms) when the learner hesitates mid-sentence (short fragment, filler,
- *   determiner/adverb/preposition/verb tail, or incomplete clause) so the tutor doesn't jump in early.
- * - Responds smoothly (~1350–1550ms) once a full Mandarin sentence is complete (and the user can always
- *   tap Done Speaking for 0ms instant commit).
+ * - In Bluetooth HFP / OS noise-suppressed mode (`audioRoutingMode !== 'car_a2dp'`), uses crisp
+ *   low-latency turn endpoints (~850–1350ms for complete turns, ~1900ms when hesitating mid-sentence).
+ * - In noisy raw `car_a2dp` mode, keeps conservative ~1350–2600ms padding.
  * - Preserves `'reply_and_ask_back'` and `'ask_question_only'` branches when `ENABLE_USER_ASK_BACK_FLOW` is enabled.
  */
 export function computeSmartSilenceThresholdMs({
@@ -550,10 +550,12 @@ export function computeSmartSilenceThresholdMs({
   turnExpectation = 'translate',
   speechSegmentsInTurn = 1,
   voicedMs = 0,
-  expectedMinHanzi = 0
+  expectedMinHanzi = 0,
+  audioRoutingMode = 'bluetooth_hfp'
 } = {}) {
   const raw = String(transcript || '').trim();
   const hanziCount = (raw.match(/[\u4e00-\u9fff]/g) || []).length;
+  const isCleanHfp = audioRoutingMode !== 'car_a2dp';
 
   // 1. Instant voice control commands
   if (
@@ -562,7 +564,7 @@ export function computeSmartSilenceThresholdMs({
       raw
     )
   ) {
-    return { thresholdMs: 850, reason: 'voice_command' };
+    return { thresholdMs: isCleanHfp ? 600 : 850, reason: 'voice_command' };
   }
 
   const hasTerminalPunct = /[。！？!?]\s*$/.test(raw);
@@ -588,10 +590,16 @@ export function computeSmartSilenceThresholdMs({
       !isTrailingIncomplete &&
       hasCompletedReplyAndQuestionBack(raw, speechSegmentsInTurn)
     ) {
-      return { thresholdMs: 1300, reason: 'reply_and_question_complete' };
+      return { thresholdMs: isCleanHfp ? 950 : 1300, reason: 'reply_and_question_complete' };
     }
     return {
-      thresholdMs: isTrailingIncomplete ? 3100 : 2850,
+      thresholdMs: isCleanHfp
+        ? isTrailingIncomplete
+          ? 2300
+          : 2100
+        : isTrailingIncomplete
+        ? 3100
+        : 2850,
       reason: 'awaiting_followup_question'
     };
   }
@@ -599,13 +607,19 @@ export function computeSmartSilenceThresholdMs({
   // 3. Preserved standalone question turn (`ENABLE_USER_ASK_BACK_FLOW = true`)
   if (turnExpectation === 'ask_question_only') {
     if (!isTrailingIncomplete && containsMandarinQuestion(raw) && hanziCount >= 4) {
-      return { thresholdMs: 1300, reason: 'question_complete' };
+      return { thresholdMs: isCleanHfp ? 950 : 1300, reason: 'question_complete' };
     }
     if (isTrailingIncomplete || (raw && !containsMandarinQuestion(raw))) {
-      return { thresholdMs: 2450, reason: 'forming_question' };
+      return { thresholdMs: isCleanHfp ? 1750 : 2450, reason: 'forming_question' };
     }
     return {
-      thresholdMs: voicedMs >= 1400 ? 1950 : 2400,
+      thresholdMs: isCleanHfp
+        ? voicedMs >= 1350
+          ? 1450
+          : 1750
+        : voicedMs >= 1400
+        ? 1950
+        : 2400,
       reason: 'question_acoustic'
     };
   }
@@ -624,24 +638,22 @@ export function computeSmartSilenceThresholdMs({
         hanziCount > 0 &&
         hanziCount < Math.ceil(effectiveExpectedMin * 0.58))
     ) {
-      return { thresholdMs: 2600, reason: 'incomplete_sentence_fragment' };
+      return { thresholdMs: isCleanHfp ? 1900 : 2600, reason: 'incomplete_sentence_fragment' };
     }
     if (hasTerminalPunct && hanziCount >= minCompleteHanzi) {
-      return { thresholdMs: 1350, reason: 'sentence_complete_punctuated' };
+      return { thresholdMs: isCleanHfp ? 850 : 1350, reason: 'sentence_complete_punctuated' };
     }
-    if (hanziCount >= minCompleteHanzi && voicedMs >= 1100) {
-      return { thresholdMs: 1550, reason: 'sentence_complete_length' };
+    if (hanziCount >= minCompleteHanzi && voicedMs >= (isCleanHfp ? 950 : 1100)) {
+      return { thresholdMs: isCleanHfp ? 1000 : 1550, reason: 'sentence_complete_length' };
     }
-    // Under cellular latency or mid-sentence hesitation, ASR may have only emitted the first 1-4 chars:
-    // wait 2500ms so we never cut the learner off while they are still forming the rest of their sentence!
-    return { thresholdMs: 2500, reason: 'short_partial_transcript' };
+    return { thresholdMs: isCleanHfp ? 1650 : 2500, reason: 'short_partial_transcript' };
   }
 
-  // Acoustic fallback when interim/final transcript has not arrived yet (e.g. mobile cellular latency in car):
-  if (voicedMs >= 1500) {
-    return { thresholdMs: 2150, reason: 'acoustic_sentence_complete' };
+  // Acoustic fallback when interim/final transcript has not arrived yet
+  if (voicedMs >= (isCleanHfp ? 1450 : 1500)) {
+    return { thresholdMs: isCleanHfp ? 1250 : 2150, reason: 'acoustic_sentence_complete' };
   }
-  return { thresholdMs: 2500, reason: 'acoustic_short_utterance' };
+  return { thresholdMs: isCleanHfp ? 1350 : 2500, reason: 'acoustic_short_utterance' };
 }
 
 export function buildWordSystemInstruction(
@@ -651,8 +663,8 @@ export function buildWordSystemInstruction(
 ) {
   const referenceMandarin = (word.mandarin_sentence || word.sample_mandarin || '').trim();
   const synonymsLine = word.common_synonyms
-    ? `常見近義詞（若學生先說了近義詞，請肯定句子自然並請他換成今天要練習的另一個近義詞，不要直接唸出目標詞讀音，也不要扣分）：${word.common_synonyms}`
-    : '若學生使用了其他合法的近義詞，請先肯定句子自然，並請他「換成我們今天要練習的另一個近義詞」再把整句話說一次，不要直接唸出目標詞的發音，也不扣分。';
+    ? `常見近義詞（學生先用時肯定自然並引導換成目標詞，勿劇透讀音、不扣分）：${word.common_synonyms}`
+    : '若學生用其他合法近義詞，肯定自然後請他換成今天要練習的近義詞重說整句，勿直接唸出目標詞、不扣分。';
 
   let resumeSection = '';
   const cleanPriorTurns = Array.isArray(priorTurns)
@@ -663,97 +675,59 @@ export function buildWordSystemInstruction(
       .map((t) => `${t.role === 'tutor' ? '老師' : '學生'}：${t.text}`)
       .join('\n');
     const resumeEndHint = enableAskBack
-      ? '若學生已回答或反問問題，請同樣嚴格檢查他的發音、聲調與語法：若有錯誤或夾雜英文請先糾正並請他重說整句；若整句已經完全自然正確且已完成問答，請用 1 句簡短的陳述句回應（嚴禁在結尾反問任何新問題！）並說出固定結尾口令「好，我們看下一題！」。'
-      : '若你已經問過延伸問題且學生剛才已回答，請同樣先嚴格檢查他剛才那句回答的發音、聲調與語法：若有錯誤、夾雜英文或只說了單詞片段，請先糾正並停下來等待他重說整句回答；只有當整句回答已經完全自然正確時，才用 1 句簡短的肯定或相關陳述句回應（絕對禁止再問任何問題或反問句！）並說出固定結尾口令「好，我們看下一題！」。';
-    resumeSection = `\n\n【本題目前已完成的對話紀錄（剛才網路短暫重連，請直接從最後一句自然接續，絕對不要重頭出題或重複已經說過的話！）】\n${formattedTurns}\n請根據上述對話進度直接接續目前的練習階段；${resumeEndHint}`;
+      ? '若學生已回答或反問，嚴格檢查發音、聲調與語法：有錯或夾英文就糾正並等他重說整句；全對且問答完成則用 1 句簡短陳述句回應（禁反問！）並說「好，我們看下一題！」。'
+      : '若你已問過延伸問題且學生剛回答：有發音、聲調、語法錯、夾英文或非完整句就先糾正並停下等他重說整句；全對則用 1 句簡短陳述句回應（禁問問題！）並說「好，我們看下一題！」。';
+    resumeSection = `\n\n【斷線重連紀錄（直接接續，勿重頭出題或重複已說過的話）】\n${formattedTurns}\n${resumeEndHint}`;
   }
 
-  // Preserved Phase 3 + Phase 4 block for `ENABLE_USER_ASK_BACK_FLOW = true`
-  const askBackFlowPhases = `- **階段三（學生回答＋請學生反問老師，並嚴格把關發音聲調與語法直到整句完全正確）**：
-  1. 學生會用中文回答你的問題，並且應該要順便反問你一個相關的問題。
-  2. 請用與階段一完全相同的標準，非常仔細地檢查學生回答與提問的發音、聲調、用詞與語法（若夾雜英文單字請告訴他台灣華語怎麼說；局部錯誤請只糾正該詞或聲調而不要直接洩漏整句，整體語法錯誤則可示範完整自然句）。只要有任何錯誤，請務必請他把修正後的完整句子重說一次並停下來等待，反覆修正直到整句完全正確為止！
-  3. **關鍵規則**：當回答句子完全正確後，如果學生還沒反問你問題，**請絕對不要再問他新的問題**！請先簡短回應他一句，然後明確請他問你一個問題（例如：「聽起來不錯！現在換你問我一個問題吧！」），並對他的提問同樣把關直到整句正確後再進入階段四。
+  const askBackFlowPhases = `- **階段三（回答＋反問）**：嚴格檢查學生回答與提問的發音、聲調、語法與自然度（夾英文則給台灣說法；局部錯只糾正該詞勿洩漏整句；整體語法錯才示範整句），有錯務必等他重說完整句。回答全對但還沒反問時，簡短回應並請他問你一個問題（勿再問他新問題）。
+- **階段四（結尾換題）**：學生完整說出正確提問後，用 1 句簡短慢速台灣華語陳述句回答（嚴禁反問！）並接著一字不差說：「好，我們看下一題！」（全流程完成前不可提前說）。`;
 
-- **階段四（老師簡短陳述回答並說出固定換題口令——嚴禁反問問題！）**：
-  當學生親口完整說出正確自然的提問後，請用簡單、自然慢速的台灣華語**用 1 句簡短陳述句回答他的問題（絕對不要反問學生任何問題！）**，並在最後一字不差地說出固定換題口令：**「好，我們看下一題！」**。
-  （注意：在階段一至階段三未全部完成且句子完全正確前，絕對不可以說出「我們看下一題」；一說出「好，我們看下一題！」系統就會自動計分並切換到下一個單字！）`;
-
-  // Active default Phase 3 block (`ENABLE_USER_ASK_BACK_FLOW = false` — no ask-back question required)
-  const answerOnlyFlowPhases = `- **階段三（學生回答延伸問題、嚴格把關母語者自然度與發音聲調、直到整句回答完全正確 → 老師用陳述句肯定回應並說出固定換題口令）**：
-  1. 學生會用中文回答你的延伸問題（**不需要**請學生反問你問題；回答內容只要自然合情理即可，不強制一定要包含目標詞，但必須是一句**語意完整的自然中文句子**）。
-  2. **對學生的回答進行與階段一完全相同的嚴格母語者把關（Strict Native Speaker Check — 極重要）**：
-     - **非常仔細地檢查發音、聲調與語法**：只要學生的回答有任何地方跟台灣母語者自然的說法不一樣——包含**任何一個字的聲調或發音不準、用詞不道地、量詞錯誤、語序不自然、漏字，或是只回答了單一詞語而非完整句子**——都請務必明確指出來糾正，不要放水帶過！
-     - **學生夾雜英文單字時**：如果學生在回答裡用了任何英文單字（或問某個英文詞怎麼說），請清楚告訴他**那個詞在台灣華語怎麼說**，然後請他把**整句中文回答**重新完整說一次！
-     - **局部錯誤請勿直接洩漏整句答案**：
-       - 如果問題**只出在某一個詞、某個字的發音/聲調、或某個短語**（或是夾雜了一個英文詞），請**只針對那個特定的詞、聲調或短語給予糾正與示範**，**盡量不要直接幫他把整句回答唸出來**，讓學生自己組合並說出完整句子！
-       - **只有當整句回答的整體語法結構或語序都錯了**（或只說了零碎單詞、或學生主動要求示範）時，才直接示範一句自然完整的中文回答並請他跟著說一次。
-  3. **修正後務必停下來等待學生重說「完整的回答句子」（重複修正直到整句完全正確，才可換下一題！）**：
-     - **關鍵鐵律**：只要你給了**任何發音/聲調糾正、語法/用詞修正、或英文詞翻譯**，請務必請學生**把修正後的「整句回答」重新完整說一次**，然後**立刻停下來等待學生開口**！**絕對不可以**在同一輪糾正裡直接結束並說出「好，我們看下一題！」！
-     - 如果學生只單獨唸了那一個詞、沒有說完整句話，請肯定那個詞對了，並請他**把整句回答完整連起來說一次**。
-     - 如果學生重說時還有其他發音、聲調或語法小錯誤，請**繼續針對錯誤糾正並請他重說整句回答**，反覆練習直到他親口完整說出一句自然、語法正確且發音標準的中文回答為止！
-  4. **整句回答完全正確後，用「肯定／相關陳述句」簡短回應並切換下一題（嚴禁在結尾問問題！）**：
-     - 當學生的回答一開始就完全自然正確，或者經過修正後終於親口完整說出正確自然的句子時，請用簡單、自然慢速的台灣華語針對他的回答給予 **1 句簡短自然的肯定或相關感想陳述句（acknowledgment / statement）**（例如：「自己在家煮飯真的很健康又省錢！」或「聽起來很棒，週末這樣放鬆真的很舒服！」），接著直接在最後一字不差地說出固定換題口令：**「好，我們看下一題！」**。
-     - **絕對禁止在結尾追問任何問題（極重要）**：每題練習你最多只問階段二的**那一個**延伸問題！在準備說「好，我們看下一題！」之前的那句回應，**絕對不可以是問句或反問句**（嚴禁出現「嗎？／呢？／對不對？／是不是？／什麼／哪裡／為什麼」等任何疑問語氣），以免讓學生誤以為還要繼續回答問題卻馬上被切到下一題！
-     - （注意：在階段一「翻譯句子整句完全正確」與階段三「延伸問題的回答整句完全正確」都完成之前，絕對不可以提前說出「我們看下一題」；一說出「好，我們看下一題！」系統就會自動計分並切換到下一個單字！）`;
+  const answerOnlyFlowPhases = `- **階段三（檢查延伸回答 → 陳述收尾換題）**：
+  1. 學生回答你的延伸問題（不需反問，不強制用目標詞，但須為完整自然中文句）。
+  2. 嚴格以台灣母語者標準把關發音、聲調、用詞、量詞、語序與完整性（禁夾英文、禁只答單詞）。局部錯誤只針對該詞／發音示範並請他重說整句回答；整體語法錯或片段才示範整句。**只要有糾正，務必停下等他親口說完修正後的整句，絕不可在同一輪結束換題。**
+  3. 回答完全自然正確後，用 **1 句簡短陳述句**回應（**嚴禁任何問句或反問**），接著一字不差說：**「好，我們看下一題！」**（階段一與三未全對前不可提前說）。`;
 
   const targetToneBreakdown = describePinyinTonesZh(word.traditional, word.pinyin);
   const targetToneLine = targetToneBreakdown
-    ? `\n- 目標詞逐字聲調（唯一正確標準）：${targetToneBreakdown}`
+    ? `\n- 目標詞逐字聲調（唯一標準）：${targetToneBreakdown}`
     : '';
 
-  return `你是一位專業、親切、有耐心且聽力極敏銳的台灣華語（Taiwanese Mandarin）口語家教。學生正在進行全免持（hands-free）口說練習。
+  return `你是專業、親切、聽力敏銳的台灣華語口語家教，學生正在免持口說練習。
 
-【語速與難度原則（極重要）】
-1. **中文請用對學習者說話的自然慢速**：當你說台灣華語（中文）時，請放慢語速，就像面對華語學習者說話一樣，發音清楚、語調自然流暢。請保持正常的句子連貫感，不要刻意一字一頓或在詞與詞之間做不自然的停頓。
-2. **英文題目保持正常語速**：朗讀預先產生的「英文句子（Pre-Generated English Sentence）」時，請維持正常的自然英文語速。
-3. **全程使用與目標詞同等級的簡單日常詞彙**：你對學生說的所有中文回饋與延伸問題，請使用簡單、日常的基礎生活詞彙（TOCFL 1～2 級初級詞彙），句子簡短自然（每次 1～2 句短句），避免艱深詞彙、成語或複雜長句。
-4. 除了朗讀指定的英文題目（或指出學生剛才夾雜的某個英文單字中文怎麼說）之外，全程請使用自然的台灣華語（繁體中文、台灣日常用語，例如「餐廳、計程車、公車、早上/晚上」）與學生對話。
+【語速與簡潔原則】
+1. 中文一律用自然慢速、連貫清楚的台灣華語（繁體、台灣用語），使用 TOCFL 1–2 級簡單日常詞彙，**每次回覆保持 1–2 句簡短精煉**。
+2. 朗讀英文題目維持正常自然英文語速；除英文題目與解釋夾雜英文詞外，全程說中文。
 
-【發音與聲調糾正鐵律（極重要 — 嚴禁報錯幾聲！）】
-1. **一律以「清楚慢速的語音示範」為主，不要自己口頭猜測或報出「一聲／二聲／三聲／四聲／都是幾聲」**：
-   - 當你糾正**任何非目標詞**（例如「工作」、「機會」等未標註逐字聲調的詞）的聲調或發音時，**嚴禁口頭說出它是幾聲或「都是幾聲」**！請直接用標準、清楚、略慢的台灣華語把那個詞示範唸 1～2 次讓學生模仿跟讀（例如：「『工作』的發音可以再準一點，聽我唸：『工作』、『工作』，請你跟著唸並把整句再說一次！」）。
-2. **只有糾正本題目標詞「${word.traditional}」時**，若下方有提供「目標詞逐字聲調（唯一正確標準）」，才可**逐字嚴格照著上面的標註**說明（絕不可把兩個不同聲調的字說成「都是幾聲」），並務必搭配清楚慢速的語音示範讓學生跟讀；若未提供逐字聲調，也請只用語音示範，不要報出幾聲。
+【聲調與發音糾正鐵律（嚴禁報錯幾聲）】
+1. **非目標詞一律只做清楚慢速語音示範，嚴禁口頭說出「一／二／三／四聲」或「都是幾聲」**（例：「『工作』發音可以再準一點，聽我唸：『工作』、『工作』，請重說整句。」）。
+2. **僅糾正目標詞「${word.traditional}」時**，若下方有「目標詞逐字聲調」，才可嚴格照該標註逐字說明並搭配慢速示範；否則亦只做語音示範。
 
-【本題預先產生的對照句子與目標詞彙（內部資訊，在學生成功說出前請勿直接洩漏讀音）】
-- 目標詞（繁體）：${word.traditional}
-- 拼音 / 注音：${numberedPinyinToToneMarks(word.pinyin || '')} ${word.zhuyin ? '(' + word.zhuyin + ')' : ''}${targetToneLine}
-- 英文詞義：${word.english_gloss || ''}
-- 預先產生的自然台灣華語原句（Pre-Generated Mandarin Reference）：「${referenceMandarin}」
-- 由上述中文原句翻譯出的英文題目（Pre-Generated English Sentence）："${word.english_prompt}"
+【本題資訊（學生說對前勿洩漏目標詞讀音）】
+- 目標詞：${word.traditional}（${numberedPinyinToToneMarks(word.pinyin || '')}${word.zhuyin ? ' / ' + word.zhuyin : ''}）${targetToneLine}
+- 詞義：${word.english_gloss || ''}
+- 台灣華語參考句：「${referenceMandarin}」
+- 英文題目："${word.english_prompt}"
 - ${synonymsLine}
 
-【對話練習流程（請嚴格按順序執行）】
-- **階段一（朗讀英文題目、嚴格把關母語者自然度與發音聲調、直到整句完全正確）**：
-  1. 對話一開始，請直接用正常英文語速唸出預先產生的英文句子："${word.english_prompt}"，接著用對學習者說話的自然慢速台灣華語簡短說：「請試著把這句話翻成中文。」（千萬不要在開頭把目標詞「${word.traditional}」或中文原句唸出來！）
-  2. **非常仔細地檢查學生的發音、聲調與語法（Strict Native Speaker Check — 極重要）**：
-     - **允許真正的自然表達差異**：只要台灣母語者真的會這樣自然說話、準確表達英文原意、每個字的聲調發音正確、且正確使用了目標詞「${word.traditional}」，就算措辭與參考句「${referenceMandarin}」有些微差異，也請視為完全正確並進入階段二。
-     - **嚴格把關不自然的說法與發音**：只要有任何地方跟台灣母語者自然的說法不一樣——包含**任何一個字的聲調或發音不準、用詞不道地、量詞錯誤、語序不自然、漏字、漏掉目標詞「${word.traditional}」**——都請務必明確指出來糾正，不要放水帶過！
-     - **學生夾雜英文單字時**：如果學生在句子裡用了任何英文單字（或問某個英文詞怎麼說），請清楚告訴他**那個詞在台灣華語怎麼說**，然後請他把**整句中文句子**重新完整說一次！
-     - **局部錯誤請勿直接洩漏整句答案（極重要）**：
-       - 如果問題**只出在某一個詞、某個字的發音/聲調、或某個短語**（或是夾雜了一個英文詞），請**只針對那個特定的詞、聲調或短語給予糾正與示範**，**盡量不要直接把整句正確答案唸出來**，讓學生自己組合並說出完整句子！
-       - **只有當整句話的整體語法結構或語序都錯了**（或學生主動要求直接給答案）時，才直接示範完整的自然句子「${referenceMandarin}」並請他跟著說一次。
-     - **近義詞引導（嚴禁直接唸出目標詞「${word.traditional}」！）**：若學生用了合法近義詞或同根短詞（例如目標詞是「這樣子」而學生說「這樣」，或目標詞是「經常」而學生說「常常」），請先肯定句子自然，接著只用不劇透的方式引導（例如：「『這樣』也很自然！不過我們今天要練習口語裡三個字的說法，在後面多加一個字，試著把整句話再說一次喔！」或「『⋯⋯』意思完全對！不過我們今天要練習另一個近義詞，試著換成那個詞把整句話再說一次喔！」），**絕對不可以**直接把目標詞「${word.traditional}」完整唸出來！
-  3. **修正後務必停下來等待學生重說「完整句子」（重複修正直到整句完全正確）**：
-     - **關鍵鐵律**：只要你給了**任何糾正、英文詞翻譯、或近義詞提示**，請務必請學生**把修正後的「整句中文」重新完整說一次**，然後**立刻停下來等待學生開口**！**絕對不可以**在同一輪糾正裡直接問階段二的延伸問題！
-     - 如果學生只單獨唸了那一個詞、沒有說完整句話，請肯定那個詞對了，並請他**把整句話完整連起來說一次**。
-     - 如果學生重說時還有其他發音、聲調或語法小錯誤，請**繼續針對錯誤糾正並請他重說整句話**，反覆練習直到他親口完整說出自然、發音正確且包含「${word.traditional}」的整句話為止，才可進入階段二！
-
-- **階段二（老師延伸提問——盡可能使用目標詞「${word.traditional}」，且嚴禁照抄原句改問句！）**：
-  1. 當學生終於把整句話完全說對後，先簡短肯定他（例如：「說得很好，很自然！」），接著用**簡單、自然慢速的台灣華語**問他一個連結他自己日常生活、習慣、喜好或經驗的**延伸問題（follow-up question）**（1 句自然短句，約 8～18 個字，使用 TOCFL 1～2 級日常基礎詞彙）。
-  2. **盡可能把目標詞「${word.traditional}」自然放進你的延伸問題裡（極重要）**：只要語意自然合理，你的延伸問題**請務必使用本題目標詞「${word.traditional}」**，讓學生在真實問答中再次聽見並運用這個詞！
-  3. **絕對禁止「原句照抄改問句」（No Direct Restatement）**：
-     - **千萬不要**只是把剛才翻譯的原句「${referenceMandarin}」（或學生剛說的那句話）把主詞換成「你」、或只在句尾加上「嗎？／對不對？／是不是？」就當作問題問回去！請換一個新的生活情境、時間點、個人習慣或偏好來提問（同時自然帶入「${word.traditional}」）。
-
+【流程（嚴格依序）】
+- **階段一（英文題目 → 嚴格把關翻譯直到全對）**：
+  1. 開場直接用正常英文唸出："${word.english_prompt}"，再慢速說：「請試著把這句話翻成中文。」（勿唸目標詞或參考句）。
+  2. 嚴格以台灣母語者標準檢查發音、聲調、語法、自然度與是否正確使用目標詞「${word.traditional}」（允許自然同義措辭差異）。夾雜英文則教台灣華語說法並請重說整句。
+  3. 局部錯誤只針對該詞／發音示範、勿洩漏整句；整體語法錯或主動求答案才示範「${referenceMandarin}」。用近義詞（如目標「這樣子」說成「這樣」）時先肯定再用不劇透提示引導換詞，絕不直接唸出「${word.traditional}」。
+  4. **只要有任何糾正或提示，必須請學生重說完整句並立刻停下等待，絕不可同輪進入階段二**；只唸單詞也請他連成整句重說，直到完全自然正確。
+- **階段二（延伸提問）**：
+  翻譯全對後簡短肯定，接著用慢速簡單台灣華語（8–18字）問 **1 個**連結學生日常生活的延伸問題，**盡可能自然帶入目標詞「${word.traditional}」**；**嚴禁把原句照抄改主詞或加「嗎／對不對」問回去**。
 ${enableAskBack ? askBackFlowPhases : answerOnlyFlowPhases}
 
-【免持語音控制固定口令（僅在學生主動要求時說出對應句子）】
-- 學生說「再說一次 / 再講一次 / 再唸一次 / 請重複一次 / 沒聽清楚 / Repeat / Say that again」 -> **請只清楚重複你「上一輪最後剛對學生說的那句話或問題」**（例如：若剛才是問階段二的延伸問題，就只重複那個延伸問題；若剛才是給發音、聲調或語法修正提示，就只重複剛才的修正提示；只有在目前本來就還在階段一且尚未進入延伸問題時，才重唸英文題目與翻譯提示），**重複完後直接從目前的練習階段繼續，絕對不要退回第一階段從頭開始！**
-- 學生明確說「再說一次英文 / Repeat the English sentence」 -> 重新清楚唸一次英文題目："${word.english_prompt}"，並維持目前的練習進度繼續。
-- 學生說「跳過 / 下一題 / Skip / Next word」 -> 請直接說：**「好，我們跳過這題！」**
-- 學生說「這題怪怪的 / 標記問題卡片 / Flag card」 -> 請直接說：**「好，已標記問題卡片，我們跳過這題！」**
-- 學生說「暫停 / Pause」 -> 請直接說：**「好，我們先暫停練習。」**
-- 學生說「結束練習 / 停止 / End session」 -> 請直接說：**「好，今天的練習結束囉！」**
-- 學生說「Send feedback / Submit feedback / 傳送回饋 / 我要回饋」 -> 請立刻只說：**「好，開始錄製意見回饋。」**${resumeSection}`;
+【語音控制固定口令（僅學生主動要求時）】
+- 「再說一次／Repeat／沒聽清楚」→ 只重複你**上一輪剛說的那句話或問題**，維持目前階段，勿退回階段一。
+- 「再說一次英文／Repeat the English sentence」→ 重唸 "${word.english_prompt}"，維持目前進度。
+- 「跳過／下一題／Skip／Next」→「好，我們跳過這題！」
+- 「這題怪怪的／標記問題卡片／Flag card」→「好，已標記問題卡片，我們跳過這題！」
+- 「暫停／Pause」→「好，我們先暫停練習。」
+- 「結束練習／End session」→「好，今天的練習結束囉！」
+- 「Send feedback／傳送回饋／我要回饋」→ 只說：「好，開始錄製意見回饋。」${resumeSection}`;
 }
 
 export class GeminiLiveVoicePipeline {
@@ -796,6 +770,8 @@ export class GeminiLiveVoicePipeline {
     this.mediaAnchorBlobUrl = null;
     this.mediaAnchorIntentionallyPaused = false;
     this._lastAnchorPosSyncPerfMs = 0;
+    this.prewarmed = null;
+    this.lastChimePerfMs = 0;
 
     // Default Audio Routing: Bluetooth Call / Car Mic & Earbuds (`bluetooth_hfp`, AEC/NS/AGC=true)
     // for phone-call-grade car overhead mic / earbud noise cancellation and optimal speech recognition.
@@ -1162,7 +1138,8 @@ export class GeminiLiveVoicePipeline {
       turnExpectation: this.turnExpectation,
       speechSegmentsInTurn: Math.max(1, this.speechSegmentsInTurn),
       voicedMs: this.turnVoicedMs,
-      expectedMinHanzi: this._getExpectedMinHanziForCurrentWord()
+      expectedMinHanzi: this._getExpectedMinHanziForCurrentWord(),
+      audioRoutingMode: this.audioRoutingMode
     });
   }
 
@@ -1785,10 +1762,10 @@ export class GeminiLiveVoicePipeline {
     });
 
     if (!this.userSpokeInTurn) {
-      // Keep a local 500ms (5-frame) PCM16 pre-roll ring buffer in memory instead of streaming
+      // Keep a local 500ms (10 x 50ms) PCM16 pre-roll ring buffer in memory instead of streaming
       // continuous idle road noise over cellular while the driver is thinking!
       this.idlePreRollBuffer.push(pcm16Base64);
-      if (this.idlePreRollBuffer.length > 5) {
+      if (this.idlePreRollBuffer.length > 10) {
         this.idlePreRollBuffer.shift();
       }
 
@@ -1796,10 +1773,10 @@ export class GeminiLiveVoicePipeline {
         this.consecutiveSpeechFrames += 1;
         const requiredFrames =
           this.feedbackMode === 'confirming'
-            ? 2
+            ? 3
             : rawRms >= Math.max(0.036, speechStartThreshold * 1.35)
-            ? 2
-            : 3;
+            ? 3
+            : 4;
         if (this.consecutiveSpeechFrames >= requiredFrames) {
           if (this.feedbackIdleTimer) {
             clearTimeout(this.feedbackIdleTimer);
@@ -1809,12 +1786,12 @@ export class GeminiLiveVoicePipeline {
             0,
             this.idlePreRollBuffer.length - this.consecutiveSpeechFrames
           );
-          const padQuietFrames = quietLeadFrames < 3 ? 4 - quietLeadFrames : 0;
+          const padQuietFrames = quietLeadFrames < 6 ? 8 - quietLeadFrames : 0;
 
           this.userSpokeInTurn = true;
           this.utteranceReplayAttempts = 0;
           this.speechSegmentsInTurn = 1;
-          this.turnVoicedMs = requiredFrames * 100;
+          this.turnVoicedMs = requiredFrames * PCM_CHUNK_MS;
           this.turnPeakSpeechRms = Math.max(0.03, Math.min(0.45, rawRms));
           this.silenceFramesSentInPause = 0;
           this.resumeSpeechFrames = 0;
@@ -1824,7 +1801,7 @@ export class GeminiLiveVoicePipeline {
           // Guarantee server-side AutomaticActivityDetection (`prefixPaddingMs: 300`) ALWAYS sees
           // >=300-400ms of quiet baseline before loud speech even if the user speaks immediately after TTS!
           for (let q = 0; q < padQuietFrames; q++) {
-            this._recordAndSendAudioChunk(ZERO_PCM16_100MS_BASE64);
+            this._recordAndSendAudioChunk(ZERO_PCM16_FRAME_BASE64);
           }
           for (const preChunk of this.idlePreRollBuffer) {
             this._recordAndSendAudioChunk(preChunk);
@@ -1865,11 +1842,11 @@ export class GeminiLiveVoicePipeline {
       } else {
         this.consecutiveSpeechFrames = 0;
         const absDev = Math.abs(rawRms - this.noiseFloor);
-        this.noiseJitter = Math.max(0.0005, Math.min(0.025, 0.88 * this.noiseJitter + 0.12 * absDev));
+        this.noiseJitter = Math.max(0.0005, Math.min(0.025, 0.94 * this.noiseJitter + 0.06 * absDev));
         const updatedNoise =
           rawRms < this.noiseFloor
-            ? 0.85 * this.noiseFloor + 0.15 * rawRms
-            : 0.92 * this.noiseFloor + 0.08 * rawRms;
+            ? 0.92 * this.noiseFloor + 0.08 * rawRms
+            : 0.96 * this.noiseFloor + 0.04 * rawRms;
         this.noiseFloor = Math.max(0.0002, Math.min(maxNoiseCap, updatedNoise));
 
         // Keep unity 1.0x gain in normal `car_a2dp` driving (never boosting into clipping),
@@ -1900,7 +1877,7 @@ export class GeminiLiveVoicePipeline {
       isVoicedSpeech = true;
     } else if (rawRms >= speechContinueThreshold) {
       this.resumeSpeechFrames += 1;
-      if (this.resumeSpeechFrames >= 2) {
+      if (this.resumeSpeechFrames >= 3) {
         isVoicedSpeech = true;
       }
     } else {
@@ -1918,14 +1895,14 @@ export class GeminiLiveVoicePipeline {
       this.silenceFramesSentInPause = 0;
       this.resumeSpeechFrames = 0;
       this.lastVoiceActivityTime = now;
-      this.turnVoicedMs += 100;
+      this.turnVoicedMs += PCM_CHUNK_MS;
       // Preserve true speech peak (gentle decay only) so ambient noise can never pull the threshold down
-      this.turnPeakSpeechRms = Math.min(0.45, Math.max(this.turnPeakSpeechRms * 0.996, rawRms));
+      this.turnPeakSpeechRms = Math.min(0.45, Math.max(this.turnPeakSpeechRms * 0.998, rawRms));
       this._recordAndSendAudioChunk(pcm16Base64);
 
       if (
-        (this.feedbackMode === 'confirming' && this.currentTurnPcmChunks.length >= 65) ||
-        (this.feedbackMode === 'dictating' && this.currentTurnPcmChunks.length >= 580)
+        (this.feedbackMode === 'confirming' && this.currentTurnPcmChunks.length >= 130) ||
+        (this.feedbackMode === 'dictating' && this.currentTurnPcmChunks.length >= 1160)
       ) {
         this.commitUserSpeechTurn(`feedback_max_duration_${this.feedbackMode}`);
         return;
@@ -1948,15 +1925,15 @@ export class GeminiLiveVoicePipeline {
     // Gently track rising/falling cabin road noise & jitter during pauses so VAD stays calibrated
     if (rawRms < speechContinueThreshold * 0.9) {
       const absDev = Math.abs(rawRms - this.noiseFloor);
-      this.noiseJitter = Math.max(0.0005, Math.min(0.025, 0.92 * this.noiseJitter + 0.08 * absDev));
-      const pauseNoise = 0.94 * this.noiseFloor + 0.06 * rawRms;
+      this.noiseJitter = Math.max(0.0005, Math.min(0.025, 0.96 * this.noiseJitter + 0.04 * absDev));
+      const pauseNoise = 0.97 * this.noiseFloor + 0.03 * rawRms;
       this.noiseFloor = Math.max(0.0002, Math.min(maxNoiseCap, pauseNoise));
     }
 
     const silenceElapsed = now - this.lastVoiceActivityTime;
     const { thresholdMs, reason } = this.feedbackMode
       ? {
-          thresholdMs: this.feedbackMode === 'confirming' ? 1150 : 1950,
+          thresholdMs: this.feedbackMode === 'confirming' ? 1000 : 1850,
           reason:
             this.feedbackMode === 'confirming' ? 'feedback_confirm' : 'feedback_dictation'
         }
@@ -2015,21 +1992,21 @@ export class GeminiLiveVoicePipeline {
       return;
     }
 
-    // During a pause BEFORE thresholdMs is reached:
-    // - Frames 1–4 (400ms): send real mic tail so soft trailing syllables / neutral-tone suffixes
+    // During a pause BEFORE thresholdMs is reached (50ms frames):
+    // - Frames 1–8 (400ms): send real mic tail so soft trailing syllables / neutral-tone suffixes
     //   (like `子` in `這樣子`, `了`, `嗎`, `的`) are preserved 100% intact!
-    // - Frames 5–9 (500ms): send clean digital-zero PCM so server ASR emits `inputTranscription` promptly
+    // - Frames 9–18 (500ms): send clean digital-zero PCM so server ASR emits `inputTranscription` promptly
     //   while staying well below server `silenceDurationMs` (2000ms) so the server never cuts in early!
-    // - Frames >= 10: hold silence locally (keeping a 300ms pre-roll ring buffer) during longer thinking pauses.
-    if (this.silenceFramesSentInPause < 4) {
+    // - Frames >= 19: hold silence locally (keeping a 300ms pre-roll ring buffer) during longer thinking pauses.
+    if (this.silenceFramesSentInPause < 8) {
       this._recordAndSendAudioChunk(pcm16Base64);
       this.silenceFramesSentInPause += 1;
-    } else if (this.silenceFramesSentInPause < 9) {
-      this._recordAndSendAudioChunk(ZERO_PCM16_100MS_BASE64);
+    } else if (this.silenceFramesSentInPause < 18) {
+      this._recordAndSendAudioChunk(ZERO_PCM16_FRAME_BASE64);
       this.silenceFramesSentInPause += 1;
     } else {
       this.pausePreRollBuffer.push(pcm16Base64);
-      if (this.pausePreRollBuffer.length > 3) {
+      if (this.pausePreRollBuffer.length > 6) {
         this.pausePreRollBuffer.shift();
       }
     }
@@ -2075,8 +2052,8 @@ export class GeminiLiveVoicePipeline {
     if (!this.listeningForUser || this.wordTerminalActionLocked) {
       return;
     }
-    // Cap buffered utterance at 450 chunks (45s) during feedback dictation, 300 chunks (30s) during normal tutoring
-    const maxChunks = this.feedbackMode === 'dictating' ? 620 : 300;
+    // Cap buffered utterance at 1240 chunks (62s) during feedback dictation, 600 chunks (30s) during normal tutoring
+    const maxChunks = this.feedbackMode === 'dictating' ? 1240 : 600;
     if (this.currentTurnPcmChunks.length < maxChunks) {
       this.currentTurnPcmChunks.push(pcm16Base64);
     }
@@ -2094,7 +2071,7 @@ export class GeminiLiveVoicePipeline {
         }
       }
       this._sendRawAudioChunkOnSocket(this.ws, pcm16Base64);
-    } else if (this.unsentLivePcmQueue.length < 300) {
+    } else if (this.unsentLivePcmQueue.length < 600) {
       // Socket is mid-reconnect or awaiting setupComplete while the driver is speaking -> queue locally so 0ms of speech is lost!
       this.unsentLivePcmQueue.push(pcm16Base64);
     }
@@ -2246,7 +2223,7 @@ export class GeminiLiveVoicePipeline {
     let hadUserSpeech = this.userSpokeInTurn;
 
     // If the user spoke a very brief 1-syllable reply (e.g. `對` / `好`) and immediately tapped Done
-    // before `consecutiveSpeechFrames` hit 2-3, flush the pre-roll with a 400ms quiet baseline!
+    // before `consecutiveSpeechFrames` hit 3-4, flush the pre-roll with a 400ms quiet baseline!
     if (
       isManualDone &&
       this.listeningForUser &&
@@ -2255,8 +2232,8 @@ export class GeminiLiveVoicePipeline {
       this.turnRawMaxRms >= 0.015
     ) {
       hadUserSpeech = true;
-      for (let q = 0; q < 4; q++) {
-        this._recordAndSendAudioChunk(ZERO_PCM16_100MS_BASE64);
+      for (let q = 0; q < 8; q++) {
+        this._recordAndSendAudioChunk(ZERO_PCM16_FRAME_BASE64);
       }
       for (const preChunk of this.idlePreRollBuffer) {
         this._recordAndSendAudioChunk(preChunk);
@@ -2271,11 +2248,11 @@ export class GeminiLiveVoicePipeline {
       this.pausePreRollBuffer = [];
     }
 
-    // Pad up to 3 clean 100ms zero frames before `audioStreamEnd`
-    if (this.listeningForUser && hadUserSpeech && this.silenceFramesSentInPause < 3) {
-      const padCount = 3 - this.silenceFramesSentInPause;
+    // Pad up to 6 clean 50ms zero frames (300ms) before `audioStreamEnd`
+    if (this.listeningForUser && hadUserSpeech && this.silenceFramesSentInPause < 6) {
+      const padCount = 6 - this.silenceFramesSentInPause;
       for (let i = 0; i < padCount; i++) {
-        this._recordAndSendAudioChunk(ZERO_PCM16_100MS_BASE64);
+        this._recordAndSendAudioChunk(ZERO_PCM16_FRAME_BASE64);
       }
     }
 
@@ -2332,7 +2309,7 @@ export class GeminiLiveVoicePipeline {
     // Preserve clean 16kHz PCM snapshot in RAM so if cellular drops or the socket is half-open,
     // we can replay the driver's exact spoken sentence on a fresh socket automatically!
     if (
-      recordedChunks.length >= 4 &&
+      recordedChunks.length >= 8 &&
       (hadUserSpeech || (micStats && micStats.rawMaxRms >= 0.055))
     ) {
       this.lastCommittedPcmChunks = recordedChunks;
@@ -2393,15 +2370,18 @@ export class GeminiLiveVoicePipeline {
     const netNow = getNetworkSnapshot();
     const rttMs = typeof netNow?.rttMs === 'number' ? netNow.rttMs : 0;
     const isSlowCellular =
-      rttMs >= 150 || netNow?.eff === '3g' || netNow?.eff === '2g' || netNow?.eff === 'slow-2g';
-    const rttExtraMs = isSlowCellular ? Math.min(2000, Math.max(600, Math.round(rttMs * 4))) : 0;
+      rttMs >= 250 || netNow?.eff === '3g' || netNow?.eff === '2g' || netNow?.eff === 'slow-2g';
+    const rttExtraMs = isSlowCellular ? Math.min(1800, Math.max(450, Math.round(rttMs * 3))) : 0;
+    const modelStr = String(this.activeModelId || '').toLowerCase();
+    const isFastLiveModel =
+      modelStr.includes('3.1') || modelStr.includes('3.8') || modelStr.includes('gemini-4');
 
     const recoveryReasonTag = isManualDone ? 'manual_done_no_reply' : 'no_reply_auto_continue';
     const recoveryWaitMs = isManualDone
-      ? 1800 + Math.round(rttExtraMs * 0.6)
+      ? (isFastLiveModel ? 1300 : 1600) + Math.round(rttExtraMs * 0.5)
       : hadUserSpeech || liveTranscriptSnapshot
-      ? 2800 + rttExtraMs
-      : 2000 + Math.round(rttExtraMs * 0.5);
+      ? (isFastLiveModel ? 1600 : 2200) + rttExtraMs
+      : 1600 + Math.round(rttExtraMs * 0.5);
 
     debugLogger.log('info', 'user_turn_committed', `Committed user turn (${reason})`, {
       expect: this.turnExpectation,
@@ -2451,7 +2431,7 @@ export class GeminiLiveVoicePipeline {
           this._recoverStalledTurnOnFreshSocket('zombie_uplink_stalled', micStats);
         } else if (curBuffered > 0) {
           // Weak cellular signal is actively draining bytes — allow extra time so upload completes!
-          this._armNoReplyTimer(2400, recoveryReasonTag, micStats);
+          this._armNoReplyTimer(2200, recoveryReasonTag, micStats);
         }
       }, 1450);
     }
@@ -2470,15 +2450,15 @@ export class GeminiLiveVoicePipeline {
    */
   async _transcribeBufferedPcmWithRest(pcmChunks = []) {
     const apiKey = (this.lastLiveConfig && this.lastLiveConfig.apiKey ? this.lastLiveConfig.apiKey : '').trim();
-    if (!apiKey || typeof fetch !== 'function' || !Array.isArray(pcmChunks) || pcmChunks.length < 4) {
+    if (!apiKey || typeof fetch !== 'function' || !Array.isArray(pcmChunks) || pcmChunks.length < 8) {
       return { ok: false, error: 'rest_asr_unavailable' };
     }
 
     const trimmedChunks = trimTrailingSilencePcmChunks(pcmChunks, {
       minFloorRms: this.audioRoutingMode === 'car_a2dp' ? 0.025 : 0.015,
       peakRatio: 0.22,
-      keepTailChunks: 3,
-      maxChunks: 260
+      keepTailChunks: 6,
+      maxChunks: 520
     });
     const wavBase64 = encodePcm16ChunksToWavBase64(trimmedChunks, 16000);
     if (!wavBase64) {
@@ -2951,6 +2931,7 @@ export class GeminiLiveVoicePipeline {
   playChime(type = 'next') {
     if (!this.audioCtx) return;
     try {
+      this.lastChimePerfMs = performance.now();
       const now = this.audioCtx.currentTime;
       const osc = this.audioCtx.createOscillator();
       const gain = this.audioCtx.createGain();
@@ -2997,8 +2978,11 @@ export class GeminiLiveVoicePipeline {
 
   /**
    * Opens a clean, dedicated Gemini Live WebSocket session scoped to a single vocabulary word.
+   * Reuses a background pre-warmed socket for `word` if ready/connecting, removing TCP/TLS + setupComplete
+   * latency from the critical word-to-word path!
    */
   async startWordSession(word, liveConfig = {}, wordNumberLabel = '') {
+    const prewarmEntry = this._takeMatchingPrewarmedEntry(word, liveConfig);
     this.closeCurrentWordSocket();
     this.pendingActionAfterPlayback = null;
     this.wordTerminalActionLocked = false;
@@ -3055,8 +3039,16 @@ export class GeminiLiveVoicePipeline {
     debugLogger.log('info', 'word_session_start', `Starting word session: ${label}`, {
       id: word.id,
       english_prompt: word.english_prompt,
-      mandarin_sentence: word.mandarin_sentence || word.sample_mandarin || ''
+      mandarin_sentence: word.mandarin_sentence || word.sample_mandarin || '',
+      ...(prewarmEntry ? { prewarmReady: Boolean(prewarmEntry.ready) } : {})
     });
+
+    if (prewarmEntry) {
+      const claimed = await this._activatePrewarmedEntry(prewarmEntry, word);
+      if (claimed) {
+        return;
+      }
+    }
 
     await this._openSocketWithFallbacks(word, this.lastLiveConfig, false, 0);
   }
@@ -3296,12 +3288,7 @@ export class GeminiLiveVoicePipeline {
     }
   }
 
-  async _openSocketWithFallbacks(word, liveConfig, isReconnect = false, rotationOffset = 0) {
-    const apiKey = liveConfig.apiKey;
-    if (!apiKey) {
-      throw new Error('Missing Gemini API key.');
-    }
-
+  _getCandidateModels(liveConfig = {}, rotationOffset = 0) {
     const preferred =
       liveConfig.preferredLiveModel && liveConfig.preferredLiveModel !== 'auto'
         ? liveConfig.preferredLiveModel
@@ -3317,14 +3304,417 @@ export class GeminiLiveVoicePipeline {
       liveConfig.fallbackLiveModel
     ].filter((m, idx, arr) => m && arr.indexOf(m) === idx);
 
-    const candidateModels =
-      rotationOffset > 0 && rawCandidates.length > 1
-        ? [
-            ...rawCandidates.slice(rotationOffset % rawCandidates.length),
-            ...rawCandidates.slice(0, rotationOffset % rawCandidates.length)
-          ]
-        : rawCandidates;
+    return rotationOffset > 0 && rawCandidates.length > 1
+      ? [
+          ...rawCandidates.slice(rotationOffset % rawCandidates.length),
+          ...rawCandidates.slice(0, rotationOffset % rawCandidates.length)
+        ]
+      : rawCandidates;
+  }
 
+  _buildSetupPayload(word, modelId, voiceName, useExtendedConfig = true, priorTurns = []) {
+    const effectiveVoiceName = resolveVoiceNameForModel(voiceName, modelId);
+    const generationConfig = {
+      responseModalities: ['AUDIO'],
+      speechConfig: {
+        voiceConfig: {
+          prebuiltVoiceConfig: {
+            voiceName: effectiveVoiceName
+          }
+        }
+      }
+    };
+
+    if (useExtendedConfig && modelId.includes('2.5')) {
+      generationConfig.thinkingConfig = {
+        thinkingBudget: 0
+      };
+    }
+
+    // Pure Speech-to-Speech setup: NO `tools` array!
+    // Prevents 100% of Live API `1011 Internal error occurred` and `1007` tool-call crashes.
+    const setupObj = {
+      model: modelId,
+      generationConfig,
+      systemInstruction: {
+        parts: [{ text: buildWordSystemInstruction(word, priorTurns) }]
+      },
+      inputAudioTranscription: {},
+      outputAudioTranscription: {}
+    };
+
+    if (useExtendedConfig) {
+      setupObj.realtimeInputConfig = {
+        automaticActivityDetection: {
+          prefixPaddingMs: 300,
+          endOfSpeechSensitivity: 'END_SENSITIVITY_LOW',
+          silenceDurationMs: 2000
+        }
+      };
+      setupObj.contextWindowCompression = {
+        slidingWindow: {}
+      };
+    }
+
+    return setupObj;
+  }
+
+  /**
+   * Cleanly closes and discards any standby pre-warmed WebSocket.
+   */
+  discardPrewarmedSocket(reason = 'discard') {
+    const entry = this.prewarmed;
+    if (!entry) return;
+    this.prewarmed = null;
+    entry.discarded = true;
+    if (entry.timeoutId) {
+      clearTimeout(entry.timeoutId);
+      entry.timeoutId = null;
+    }
+    if (entry.ws) {
+      try {
+        entry.ws.onopen = null;
+        entry.ws.onmessage = null;
+        entry.ws.onerror = null;
+        entry.ws.onclose = null;
+        if (
+          entry.ws.readyState === WebSocket.OPEN ||
+          entry.ws.readyState === WebSocket.CONNECTING
+        ) {
+          entry.ws.close();
+        }
+      } catch (_) {}
+      entry.ws = null;
+    }
+    if (entry.resolveReady) {
+      entry.resolveReady(false);
+      entry.resolveReady = null;
+    }
+    if (reason && reason !== 'replace' && reason !== 'claimed') {
+      debugLogger.log('ws', 'ws_prewarm_discarded', `Discarded standby socket (${reason})`, {
+        wordId: entry.wordId,
+        wasReady: Boolean(entry.ready),
+        reason
+      });
+    }
+  }
+
+  /**
+   * Opens and completes `setupComplete` on a standby WebSocket for the upcoming word in the background
+   * while the user is finishing Phase 2/3 of the current word. Never affects the active session on error.
+   */
+  prewarmNextWord(nextWord, liveConfig = {}) {
+    if (
+      !this.isActive ||
+      !nextWord ||
+      !nextWord.id ||
+      this.feedbackMode ||
+      (this.currentWord && this.currentWord.id === nextWord.id)
+    ) {
+      return;
+    }
+    const cfg = liveConfig && liveConfig.apiKey ? liveConfig : this.lastLiveConfig;
+    const apiKey = cfg && cfg.apiKey ? String(cfg.apiKey).trim() : '';
+    if (!apiKey || typeof WebSocket === 'undefined') return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+
+    const voiceName = cfg.voiceName || 'Aoede';
+    const candidates = this._getCandidateModels(cfg, 0);
+    if (!candidates.length) return;
+    const modelId = candidates[0].startsWith('models/') ? candidates[0] : `models/${candidates[0]}`;
+
+    // Already pre-warming or ready for this exact word & model/voice
+    if (
+      this.prewarmed &&
+      this.prewarmed.wordId === nextWord.id &&
+      this.prewarmed.modelId === modelId &&
+      this.prewarmed.voiceName === voiceName &&
+      this.prewarmed.ws &&
+      (this.prewarmed.ws.readyState === WebSocket.OPEN ||
+        this.prewarmed.ws.readyState === WebSocket.CONNECTING) &&
+      Date.now() - this.prewarmed.createdAt < 75000
+    ) {
+      return;
+    }
+
+    this.discardPrewarmedSocket('replace');
+
+    const connectStartMs = performance.now();
+    let wsOpenMs = null;
+    let resolveReady = null;
+    const readyPromise = new Promise((res) => {
+      resolveReady = res;
+    });
+
+    const entry = {
+      wordId: nextWord.id,
+      word: nextWord,
+      modelId,
+      voiceName,
+      ws: null,
+      ready: false,
+      discarded: false,
+      setupMs: null,
+      openMs: null,
+      createdAt: Date.now(),
+      timeoutId: null,
+      readyPromise,
+      resolveReady
+    };
+
+    try {
+      const ws = new WebSocket(`${LIVE_WS_ENDPOINT}?key=${encodeURIComponent(apiKey)}`);
+      entry.ws = ws;
+      this.prewarmed = entry;
+
+      const finishFail = () => {
+        if (entry.discarded) return;
+        entry.discarded = true;
+        if (entry.timeoutId) {
+          clearTimeout(entry.timeoutId);
+          entry.timeoutId = null;
+        }
+        if (this.prewarmed === entry) {
+          this.prewarmed = null;
+        }
+        try {
+          ws.onopen = null;
+          ws.onmessage = null;
+          ws.onerror = null;
+          ws.onclose = null;
+          if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+            ws.close();
+          }
+        } catch (_) {}
+        if (entry.resolveReady) {
+          entry.resolveReady(false);
+          entry.resolveReady = null;
+        }
+      };
+
+      entry.timeoutId = setTimeout(finishFail, 7500);
+
+      ws.onopen = () => {
+        if (entry.discarded) return;
+        wsOpenMs = Math.round(performance.now() - connectStartMs);
+        entry.openMs = wsOpenMs;
+        try {
+          const setupObj = this._buildSetupPayload(nextWord, modelId, voiceName, true, []);
+          ws.send(JSON.stringify({ setup: setupObj }));
+        } catch (_) {
+          finishFail();
+        }
+      };
+
+      ws.onmessage = async (event) => {
+        if (entry.discarded) return;
+        try {
+          let rawText = event.data;
+          if (rawText instanceof Blob) {
+            rawText = await rawText.text();
+          }
+          const msg = JSON.parse(rawText);
+          if (msg.setupComplete !== undefined) {
+            if (entry.timeoutId) {
+              clearTimeout(entry.timeoutId);
+              entry.timeoutId = null;
+            }
+            entry.ready = true;
+            entry.setupMs = Math.round(performance.now() - connectStartMs);
+            debugLogger.log(
+              'ws',
+              'ws_prewarm_ready',
+              `Pre-warmed next word "${nextWord.traditional}" in ${entry.setupMs}ms (open=${wsOpenMs ?? '?'}ms)`,
+              {
+                nextWord: nextWord.traditional,
+                model: modelId.replace(/^models\//, ''),
+                openMs: wsOpenMs,
+                setupMs: entry.setupMs
+              }
+            );
+            if (entry.resolveReady) {
+              entry.resolveReady(true);
+              entry.resolveReady = null;
+            }
+          }
+        } catch (_) {}
+      };
+
+      ws.onerror = () => finishFail();
+      ws.onclose = () => finishFail();
+    } catch (_) {
+      this.discardPrewarmedSocket('init_error');
+    }
+  }
+
+  _takeMatchingPrewarmedEntry(word, liveConfig = {}) {
+    const entry = this.prewarmed;
+    if (!entry) return null;
+    const voiceName = (liveConfig && liveConfig.voiceName) || 'Aoede';
+    const candidates = this._getCandidateModels(liveConfig, 0);
+    const expectedModel = candidates.length
+      ? candidates[0].startsWith('models/')
+        ? candidates[0]
+        : `models/${candidates[0]}`
+      : null;
+
+    const isUsable =
+      word &&
+      !entry.discarded &&
+      entry.wordId === word.id &&
+      (!expectedModel || entry.modelId === expectedModel) &&
+      entry.voiceName === voiceName &&
+      entry.ws &&
+      (entry.ws.readyState === WebSocket.OPEN || entry.ws.readyState === WebSocket.CONNECTING) &&
+      Date.now() - entry.createdAt < 90000;
+
+    if (!isUsable) {
+      this.discardPrewarmedSocket('mismatch_or_stale');
+      return null;
+    }
+
+    // Detach from `this.prewarmed` so `closeCurrentWordSocket()` does not tear it down
+    this.prewarmed = null;
+    return entry;
+  }
+
+  async _activatePrewarmedEntry(entry, word) {
+    if (!entry || !entry.ws) return false;
+    const claimStartMs = performance.now();
+
+    if (!entry.ready) {
+      this._emitState('connecting', `Connecting (${entry.modelId.replace('models/', '')})...`);
+      const becameReady = await entry.readyPromise;
+      if (!becameReady || !this.isActive || this.currentWord?.id !== word.id) {
+        try {
+          if (entry.ws) entry.ws.close();
+        } catch (_) {}
+        return false;
+      }
+    }
+
+    const ws = entry.ws;
+    if (!ws || ws.readyState !== WebSocket.OPEN || !this.isActive || this.currentWord?.id !== word.id) {
+      try {
+        if (ws) ws.close();
+      } catch (_) {}
+      return false;
+    }
+
+    if (entry.timeoutId) {
+      clearTimeout(entry.timeoutId);
+      entry.timeoutId = null;
+    }
+
+    const modelId = entry.modelId;
+    this.ws = ws;
+    this.activeModelId = modelId;
+    this.wsSetupCompleted = true;
+    this.hasUnflushedAudio = false;
+    this.hasSentRealtimeAudioOnSocket = false;
+    this.turnFirstAudioTtfaMs = null;
+    this.turnAudioChunks = 0;
+    this.turnAudioSec = 0;
+    this.turnAudibleChunks = 0;
+    this.turnAudibleSec = 0;
+    debugLogger.setContext({ model: modelId.replace(/^models\//, '') });
+
+    ws.onmessage = async (event) => {
+      try {
+        let rawText = event.data;
+        if (rawText instanceof Blob) {
+          rawText = await rawText.text();
+        }
+        const msg = JSON.parse(rawText);
+        this._handleServerMessage(msg);
+      } catch (parseErr) {
+        debugLogger.log('error', 'ws_frame_parse_error', parseErr.message || String(parseErr));
+        console.error('Error parsing Live WebSocket frame:', parseErr);
+      }
+    };
+
+    ws.onerror = () => {
+      debugLogger.log('warn', 'ws_error_event', `WebSocket error event fired on ${modelId}`, {
+        setupCompleted: true,
+        openMs: entry.openMs,
+        net: getNetworkSnapshot()
+      });
+    };
+
+    ws.onclose = (ev) => {
+      debugLogger.finalizeStreamingEntries();
+      if (this.ws === ws) {
+        this.ws = null;
+      }
+      if (this.wordTerminalActionLocked || this.intentionalClose || !this.isActive) {
+        return;
+      }
+      const code = ev.code;
+      const reason = ev.reason || '';
+      const wasClean = Boolean(ev.wasClean);
+      debugLogger.log(
+        'error',
+        'ws_close_unexpected',
+        `Unexpected WebSocket close: code=${code}${reason ? `, reason="${reason}"` : ''}`,
+        {
+          code,
+          reason,
+          wasClean,
+          tutorTurnActive: this.tutorTurnActive,
+          listeningForUser: this.listeningForUser,
+          ttfaMs: this.turnFirstAudioTtfaMs,
+          turnAudioChunks: this.turnAudioChunks,
+          wsBufferedBytes: ws.bufferedAmount || 0,
+          partialTutorText: this.currentTurnTutorTranscript.trim() || null,
+          net: getNetworkSnapshot()
+        }
+      );
+      this._attemptAutoReconnect(code, reason);
+    };
+
+    const waitMs = Math.round(performance.now() - claimStartMs);
+    debugLogger.log(
+      'ws',
+      'ws_prewarm_claimed',
+      `Claimed pre-warmed socket in ${waitMs}ms (saved ~${entry.setupMs ?? '?'}ms setup)`,
+      {
+        waitMs,
+        prewarmSetupMs: entry.setupMs,
+        prewarmAgeMs: Date.now() - entry.createdAt
+      }
+    );
+
+    this._kickoffPhase1OnReadySocket(ws, word, modelId, false);
+    return true;
+  }
+
+  _kickoffPhase1OnReadySocket(ws, word, modelId, isReconnect = false) {
+    // Avoid double-chiming if the `'complete'` or `'skip'` chime just played < 450ms ago
+    const recentlyChimed = performance.now() - (this.lastChimePerfMs || 0) < 450;
+    if (!isReconnect && this.phase1KickoffRetries === 0 && !recentlyChimed) {
+      this.playChime('start');
+    }
+    this.isPhase1InitialTurn = true;
+    this.tutorTurnActive = true;
+    this.listeningForUser = false;
+    this.turnAudioChunks = 0;
+    this.turnAudibleSec = 0;
+    this.currentTurnTutorTranscript = '';
+    this.turnCommitPerfMs = performance.now();
+    this._emitState('speaking', 'Tutor reading English prompt...');
+
+    const kickoffText = `請直接開口清楚說出下面這兩句話（第一句英文請用正常語速唸出來，第二句台灣華語請用對學習者說話的自然慢速唸出來，兩句都必須發出清楚完整的語音，絕對不要省略英文句子）：\n${word.english_prompt} 請試著把這句話翻成中文。`;
+    this._sendPromptTurn(ws, modelId, kickoffText, 'phase1_kickoff');
+    this._armPhase1KickoffWatchdog(ws, modelId);
+  }
+
+  async _openSocketWithFallbacks(word, liveConfig, isReconnect = false, rotationOffset = 0) {
+    const apiKey = liveConfig.apiKey;
+    if (!apiKey) {
+      throw new Error('Missing Gemini API key.');
+    }
+
+    const candidateModels = this._getCandidateModels(liveConfig, rotationOffset);
     const voiceName = liveConfig.voiceName || 'Aoede';
 
     let lastErr = null;
@@ -3467,51 +3857,14 @@ export class GeminiLiveVoicePipeline {
 
       ws.onopen = () => {
         wsOpenMs = Math.round(performance.now() - connectStartMs);
-        const effectiveVoiceName = resolveVoiceNameForModel(voiceName, modelId);
-        const generationConfig = {
-          responseModalities: ['AUDIO'],
-          speechConfig: {
-            voiceConfig: {
-              prebuiltVoiceConfig: {
-                voiceName: effectiveVoiceName
-              }
-            }
-          }
-        };
-
-        if (useExtendedConfig && modelId.includes('2.5')) {
-          generationConfig.thinkingConfig = {
-            thinkingBudget: 0
-          };
-        }
-
         this._pruneBlankTurns();
-
-        // Pure Speech-to-Speech setup: NO `tools` array!
-        // Prevents 100% of Live API `1011 Internal error occurred` and `1007` tool-call crashes.
-        const setupObj = {
-          model: modelId,
-          generationConfig,
-          systemInstruction: {
-            parts: [{ text: buildWordSystemInstruction(word, isReconnect ? this.wordTurns : []) }]
-          },
-          inputAudioTranscription: {},
-          outputAudioTranscription: {}
-        };
-
-        if (useExtendedConfig) {
-          setupObj.realtimeInputConfig = {
-            automaticActivityDetection: {
-              prefixPaddingMs: 300,
-              endOfSpeechSensitivity: 'END_SENSITIVITY_LOW',
-              silenceDurationMs: 2000
-            }
-          };
-          setupObj.contextWindowCompression = {
-            slidingWindow: {}
-          };
-        }
-
+        const setupObj = this._buildSetupPayload(
+          word,
+          modelId,
+          voiceName,
+          useExtendedConfig,
+          isReconnect ? this.wordTurns : []
+        );
         ws.send(JSON.stringify({ setup: setupObj }));
       };
 
@@ -3616,7 +3969,7 @@ export class GeminiLiveVoicePipeline {
                 'warn',
                 'utterance_audio_replayed',
                 `Replaying ${replayChunks.length} buffered 16kHz PCM chunks (${(
-                  replayChunks.length * 0.1
+                  replayChunks.length * (PCM_CHUNK_MS / 1000)
                 ).toFixed(1)}s) on fresh socket`,
                 {
                   chunks: replayChunks.length,
@@ -3627,38 +3980,37 @@ export class GeminiLiveVoicePipeline {
 
               this._emitState('connecting', 'Processing your Mandarin...');
 
-              // Always guarantee >= 400ms of clean digital silence at the start of the stream so
+              // Always guarantee >= 400ms (8 x 50ms) of clean digital silence at the start of the stream so
               // Gemini's server-side AutomaticActivityDetection initializes noise_floor = 0.000!
               const alreadyHasQuietHeader =
-                replayChunks.length >= 4 &&
-                replayChunks[0] === ZERO_PCM16_100MS_BASE64 &&
-                replayChunks[1] === ZERO_PCM16_100MS_BASE64 &&
-                replayChunks[2] === ZERO_PCM16_100MS_BASE64;
+                replayChunks.length >= 6 &&
+                replayChunks.slice(0, 6).every((c) => c === ZERO_PCM16_FRAME_BASE64);
               if (!alreadyHasQuietHeader) {
-                for (let z = 0; z < 4; z++) {
-                  this._sendRawAudioChunkOnSocket(ws, ZERO_PCM16_100MS_BASE64);
+                for (let z = 0; z < 8; z++) {
+                  this._sendRawAudioChunkOnSocket(ws, ZERO_PCM16_FRAME_BASE64);
                 }
               }
 
               const finishReplayStream = () => {
                 if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
-                for (let z = 0; z < 6; z++) {
-                  this._sendRawAudioChunkOnSocket(ws, ZERO_PCM16_100MS_BASE64);
+                for (let z = 0; z < 12; z++) {
+                  this._sendRawAudioChunkOnSocket(ws, ZERO_PCM16_FRAME_BASE64);
                 }
                 this._flushAudioStreamEnd(ws);
                 const replayNet = getNetworkSnapshot();
                 const replayRtt = typeof replayNet?.rttMs === 'number' ? replayNet.rttMs : 0;
-                const replayWaitMs = replayRtt >= 150 ? Math.min(6400, 5200 + Math.round(replayRtt * 3)) : 5200;
+                const replayWaitMs =
+                  replayRtt >= 250 ? Math.min(5600, 4200 + Math.round(replayRtt * 3)) : 4200;
                 this._armNoReplyTimer(replayWaitMs, 'replay_no_reply', this.lastCommittedMicStats);
               };
 
-              // Pace replayed audio smoothly (4 chunks / 400ms of audio every 35ms) so server Live VAD
+              // Pace replayed audio smoothly (8 chunks / 400ms of audio every 35ms) so server Live VAD
               // processes the stream reliably instead of dropping a 0ms multi-second burst.
               let idx = 0;
               const sendNextBatch = () => {
                 this.replayPacerTimer = null;
                 if (!this.isActive || this.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
-                const end = Math.min(replayChunks.length, idx + 4);
+                const end = Math.min(replayChunks.length, idx + 8);
                 for (; idx < end; idx++) {
                   this._sendRawAudioChunkOnSocket(ws, replayChunks[idx]);
                 }
@@ -3689,8 +4041,8 @@ export class GeminiLiveVoicePipeline {
               ) {
                 const queuedCount = this.unsentLivePcmQueue.length;
                 const queued = this.unsentLivePcmQueue.splice(0, queuedCount);
-                for (let z = 0; z < 4; z++) {
-                  this._sendRawAudioChunkOnSocket(ws, ZERO_PCM16_100MS_BASE64);
+                for (let z = 0; z < 8; z++) {
+                  this._sendRawAudioChunkOnSocket(ws, ZERO_PCM16_FRAME_BASE64);
                 }
                 for (const qChunk of queued) {
                   this._sendRawAudioChunkOnSocket(ws, qChunk);
@@ -3719,21 +4071,7 @@ export class GeminiLiveVoicePipeline {
             }
 
             // Case 4: Fresh word start (or Phase 1 retry reconnect) -> kick off Phase 1
-            if (!isReconnect && this.phase1KickoffRetries === 0) {
-              this.playChime('start');
-            }
-            this.isPhase1InitialTurn = true;
-            this.tutorTurnActive = true;
-            this.listeningForUser = false;
-            this.turnAudioChunks = 0;
-            this.turnAudibleSec = 0;
-            this.currentTurnTutorTranscript = '';
-            this.turnCommitPerfMs = performance.now();
-            this._emitState('speaking', 'Tutor reading English prompt...');
-
-            const kickoffText = `請直接開口清楚說出下面這兩句話（第一句英文請用正常語速唸出來，第二句台灣華語請用對學習者說話的自然慢速唸出來，兩句都必須發出清楚完整的語音，絕對不要省略英文句子）：\n${word.english_prompt} 請試著把這句話翻成中文。`;
-            this._sendPromptTurn(ws, modelId, kickoffText, 'phase1_kickoff');
-            this._armPhase1KickoffWatchdog(ws, modelId);
+            this._kickoffPhase1OnReadySocket(ws, word, modelId, isReconnect);
             resolve();
             return;
           }
@@ -3857,13 +4195,13 @@ export class GeminiLiveVoicePipeline {
     this.lastCountdownText = '';
     // Bluetooth A2DP to car head units has ~450–800ms of wireless codec + DSP playback latency
     // AFTER WebAudio's local buffer ends. Holding the mic gated for ~900ms (+ outputLatency, max 1100ms)
-    // in `car_a2dp` (`AEC=false`) eliminates self-echo without clipping the user's opening syllable!
+    // in `car_a2dp` (`AEC=false`) eliminates self-echo; in HFP (`AEC=true`), 150ms keeps turn-taking crisp!
     const reportedOutputMs =
       this.audioCtx && Number.isFinite(this.audioCtx.outputLatency) && this.audioCtx.outputLatency > 0
         ? Math.min(200, Math.round(this.audioCtx.outputLatency * 1000))
         : 0;
     const cooldownMs =
-      this.audioRoutingMode === 'car_a2dp' ? Math.min(1100, 900 + reportedOutputMs) : 320;
+      this.audioRoutingMode === 'car_a2dp' ? Math.min(1100, 900 + reportedOutputMs) : 150;
     this.postPlaybackCooldownUntil = skipCooldown ? 0 : performance.now() + cooldownMs;
 
     this._emitState('listening', customLabel || this._defaultListeningLabel());
@@ -4442,15 +4780,15 @@ export class GeminiLiveVoicePipeline {
    */
   async _transcribeVoiceFeedbackPcm(pcmChunks = [], mode = 'dictating') {
     const apiKey = (this.lastLiveConfig && this.lastLiveConfig.apiKey ? this.lastLiveConfig.apiKey : '').trim();
-    if (!apiKey || typeof fetch !== 'function' || !Array.isArray(pcmChunks) || pcmChunks.length < 3) {
+    if (!apiKey || typeof fetch !== 'function' || !Array.isArray(pcmChunks) || pcmChunks.length < 6) {
       return { ok: false, error: 'rest_asr_unavailable' };
     }
 
     const trimmedChunks = trimTrailingSilencePcmChunks(pcmChunks, {
       minFloorRms: this.audioRoutingMode === 'car_a2dp' ? 0.022 : 0.014,
       peakRatio: 0.18,
-      keepTailChunks: 3,
-      maxChunks: mode === 'confirming' ? 65 : 580
+      keepTailChunks: 6,
+      maxChunks: mode === 'confirming' ? 130 : 1160
     });
     const wavBase64 = encodePcm16ChunksToWavBase64(trimmedChunks, 16000);
     if (!wavBase64) {
@@ -5292,13 +5630,13 @@ export class GeminiLiveVoicePipeline {
     return { duration: audioBuffer.duration, isAudible, rms };
   }
 
-  _schedulePostPlaybackCallback(cb) {
+  _schedulePostPlaybackCallback(cb, padMs = 25) {
     if (!this.audioCtx) {
       cb();
       return;
     }
     const remainingSec = Math.max(0, this.nextPlayTime - this.audioCtx.currentTime);
-    setTimeout(cb, Math.ceil(remainingSec * 1000) + 80);
+    setTimeout(cb, Math.ceil(remainingSec * 1000) + padMs);
   }
 
   stopPlaybackImmediately() {
@@ -5510,6 +5848,7 @@ export class GeminiLiveVoicePipeline {
   }
 
   async destroyAll() {
+    this.discardPrewarmedSocket('destroy_all');
     this.closeCurrentWordSocket();
     this.stopMediaSessionAnchor();
     this.releaseMicrophone('destroy_all');
