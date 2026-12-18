@@ -33,6 +33,13 @@ Want to test the voice tutor before setting up your own copy?
 
 ## Complete Setup Guide: Clone, Self-Host & Connect Your Own Backend
 
+### Make It Your Own (Fork & Vibe-Code)
+
+It is **highly recommended** that you fork and clone this repository as your own personal copy and **iteratively customize it with vibe coding** (AI-assisted coding) to fit your exact study needs—rather than treating it as a fixed upstream app to stay synced with.
+
+- **Tailored Starting Point:** Out of the box, this app is tuned specifically for hands-free **Taiwanese Mandarin** (Taiwan TOCFL frequency word list, Traditional Chinese, Taipei accent and Taiwan everyday vocabulary, driving-first single-screen UI). With your own fork, you can easily adapt it to **standard Mainland Mandarin (HSK)**, a completely different language, desk/visual study modes, or your preferred coaching style and pacing.
+- **Built for Lightweight Iteration:** The app includes 1-tap **diagnostic logging (`Logs`)** (covering latency, speech recognition, network, and scoring telemetry) and a built-in **in-app & hands-free `Feedback` flow** (say `"Send feedback"` mid-session to log an idea directly into your Sheet's `Feedback` tab). Dropping those logs or feedback items into your AI coding assistant makes it very lightweight to tweak and improve your tutor over time.
+
 Everything runs on your own accounts—**no personal data, secrets, or API keys are ever committed to GitHub**.
 
 ### Step 1: Fork the Repository & Enable GitHub Pages
@@ -196,15 +203,6 @@ Whenever you modify [`apps-script/Code.gs`](./apps-script/Code.gs):
 2. Click **Deploy → Manage deployments** → click the **Edit (✏️)** icon on your active Web App deployment.
 3. Change **Version** to **`New version`** and click **Deploy**.  
    *(Always edit the existing deployment rather than creating a new deployment so your `/exec` URL stays the same and you don't need to re-enter it on your phone.)*
-
-### Pulling Future Updates from Upstream (Optional)
-
-If you want to merge future improvements from the original repository into your fork:
-```bash
-git remote add upstream https://github.com/jchang504/tutor.git
-git fetch upstream
-git merge upstream/gh-pages
-```
 
 ---
 
