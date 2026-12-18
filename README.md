@@ -1,98 +1,215 @@
 # Taiwanese Mandarin Driving Tutor · Hands-Free Voice SRS
 
-A hands-free, eyes-free **Taiwanese Mandarin** (`繁體中文`) vocabulary and conversational sentence tutor built for practicing out loud while driving, walking, or wearing Bluetooth earbuds.
+A hands-free, eyes-free **Taiwanese Mandarin** (`繁體中文`) vocabulary and conversational speaking tutor designed to be used out loud while driving, walking, or wearing Bluetooth earbuds.
 
-- **Real-Time Native Audio Tutor (Gemini Live API):** Reads an everyday English prompt out loud, listens to your Mandarin translation, carefully coaches your **pronunciation, tones, and natural Taiwan phrasing** until you say the complete sentence naturally, then asks one conversational follow-up question and coaches your reply before moving on.
-- **Fresh Sentences Every Review:** Automatically generates a brand-new everyday Taiwanese Mandarin sentence and English prompt after every word you practice, so you use each word in varied real-life contexts over time.
-- **FSRS v5 Spaced Repetition in Your Own Google Sheet:** Tracks stability, difficulty, due dates, and full review logs directly inside a Google Sheet you own (`Vocab`, `ReviewLog`, and `Settings` tabs).
-- **In-Car & Bluetooth Ready:** Routes audio cleanly over Bluetooth hands-free / earbuds (falling back to phone speakerphone indoors), keeps the screen awake (`Wake Lock`), and supports car steering-wheel / earbud **Previous** (restart current word) and **Next** (skip word) buttons.
+Built as a zero-build static Progressive Web App (PWA) hosted on **GitHub Pages**, backed by your own private **Google Sheet + Google Apps Script** and the **Gemini Live Native Audio API**.
 
 ---
 
-## Quick Tryout (30 Seconds — No Setup Required)
+## Key Features
 
-Want to test the voice tutor before creating a Google Sheet?
-1. Get a Gemini API key from [Google AI Studio](https://aistudio.google.com/apikey).
-2. Open **[https://jchang504.github.io/tutor/](https://jchang504.github.io/tutor/)** in Chrome on your phone or computer.
-3. Tap **Settings** (top right) → scroll down to **Optional: Direct Gemini API Key**, paste your key, and tap **Save Settings**.
-4. Tap **Start Driving Session** to practice right away with the built-in 5-word Taiwanese Mandarin sample deck.
+- **Real-Time Taiwanese Mandarin Voice Tutor (Gemini Live API):** Reads an everyday English sentence out loud, listens to your Mandarin translation, coaches your **Taiwanese Mandarin pronunciation, tones, and natural Taiwan phrasing** until you say the complete sentence naturally, then asks one conversational follow-up question and coaches your reply before moving on.
+- **Fresh Sentences on Every Review:** Automatically pre-generates a brand-new Taiwanese Mandarin sentence and English prompt after every word you complete so you practice each word in new contexts instead of memorizing one static card.
+- **FSRS v5 Spaced Repetition in Your Own Google Sheet:** Grades each completed word asynchronously in the background and stores stability, difficulty, due dates, and full review history inside your own Google Sheet (`Vocab`, `ReviewLog`, `Settings`, and `Feedback` tabs). Due reviews are ordered oldest-due first, while new words are selected in randomized order.
+- **Driving & Bluetooth First:**
+  - **Bluetooth Call (HFP)** default routes both mic and speaker through your car's overhead mic or earbuds with hardware/OS echo cancellation and noise suppression.
+  - **Single-Screen Voice Cockpit:** Oversized central **START / PAUSE** voice orb for eyes-free tapping, **Mixed** vs **New** study mode toggle, **Tap to peek** target spoiler mask, and **OLED Blackout** pure-black screen saver (keeps Android Chrome's mic live without screen glare).
+  - **Car Steering-Wheel & Earbud Controls:** **Back** repeats the tutor's last prompt, **Forward** skips to the next word, **Play/Pause** pauses or resumes.
+  - **Selectable Gemini Live Models:** Choose between `Auto`, `gemini-4-live`, `gemini-3.8-live`, `gemini-3.1-flash-live-preview`, and `gemini-2.5-flash-native-audio-preview-12-2025` in Settings.
+  - **Hands-Free Voice Commands:** Say `"再說一次"` / `"Repeat"`, `"跳過"` / `"Skip"`, `"暫停"` / `"Pause"`, `"結束練習"` / `"End session"`, or `"Send feedback"` at any time.
 
 ---
 
-## Full Setup Guide (Use Your Own Google Sheet, Apps Script & Gemini API Key)
+## Quick 30-Second Tryout (No Sheet or Fork Required)
 
-Anyone can use the hosted app at **[https://jchang504.github.io/tutor/](https://jchang504.github.io/tutor/)** with **their own private Google Sheet and Gemini API key**—your Web App URL and secret passphrase are stored *only* in your own browser's `localStorage` and are never shared with anyone else. *(If you prefer to host your own copy, see [Optional: Host Your Own GitHub Pages Copy](#optional-host-your-own-github-pages-copy) below.)*
+Want to test the voice tutor before setting up your own copy?
 
-### Step 1: Get a Gemini API Key
+1. Create a Gemini API key in [Google AI Studio](https://aistudio.google.com/apikey).
+2. Open the app in Chrome on your phone or desktop.
+3. Tap **Settings** (top right) → scroll to **Optional: Direct Gemini API Key**, paste your key, and tap **Save Settings**.
+4. Tap the large **START** circle to try the built-in 5-word Taiwanese Mandarin sample deck.
+
+---
+
+## Complete Setup Guide: Clone, Self-Host & Connect Your Own Backend
+
+Everything runs on your own accounts—**no personal data, secrets, or API keys are ever committed to GitHub**.
+
+### Step 1: Fork the Repository & Enable GitHub Pages
+
+1. Click **Fork** in the top-right corner of this GitHub repository to create your own copy (`https://github.com/<your-username>/<repo-name>`).
+2. In your forked repository, open **Settings → Pages**.
+3. Under **Build and deployment**:
+   - **Source:** `Deploy from a branch`
+   - **Branch:** `gh-pages` and folder `/ (root)`
+   - Click **Save**.
+4. Wait ~1–2 minutes for GitHub Pages to publish. Your personal app URL will be:
+   ```text
+   https://<your-username>.github.io/<repo-name>/
+   ```
+
+---
+
+### Step 2: Get a Gemini API Key
+
 1. Go to **[Google AI Studio — API Keys](https://aistudio.google.com/apikey)** and sign in with your Google account.
 2. Click **Create API key** and copy the key (starts with `AIza...`).
-   - *Tip:* Linking a billing account in Google AI Studio (Pay-as-you-go Tier 1) is recommended so Gemini Live audio sessions don't hit free-tier rate limits; typical personal voice practice costs only a few cents per session.
+3. *Recommended:* Link a billing account (Pay-as-you-go Tier 1) in Google AI Studio so real-time Gemini Live WebSocket sessions don't hit free-tier rate limits. Typical personal voice sessions cost only a few cents.
 
-### Step 2: Create Your Google Sheet & Apps Script Backend
-1. Create a brand-new blank Google Sheet at **[sheets.new](https://sheets.new)** and name it something like **`Mandarin Tutor SRS`**.
-2. In the top menu of your Google Sheet, click **Extensions → Apps Script**.
-3. In the Apps Script editor (`Code.gs`), delete the placeholder `function myFunction() {}` code, paste the **entire contents** of [`apps-script/Code.gs`](./apps-script/Code.gs) from this repository, and click **Save (💾)** (`Ctrl+S` / `Cmd+S`).
-4. Add your API key and a personal secret in **Script Properties**:
+---
+
+### Step 3: Create Your Own Backing Google Sheet
+
+Choose **either** option below (both produce the exact same clean 4-tab structure with zero pre-existing personal data):
+
+- **Option A — Make a Copy of the Blank Template Sheet (Fastest):**
+  1. Open the **[Blank Template Sheet — Make a Copy](https://docs.google.com/spreadsheets/d/10-9EZr_leabd2dLANYPOWW3qK8EyJYCTEcs0w9no8aQ/copy)** link and click **Make a copy** to save your own private copy to Google Drive.
+  2. Rename it if you like (e.g., `My Mandarin Tutor SRS`). It already contains the empty formatted **`Vocab`**, **`ReviewLog`**, **`Settings`** (default values only), and **`Feedback`** tabs.
+
+- **Option B — Start From a Brand-New Blank Sheet:**
+  1. Go to **[sheets.new](https://sheets.new)** and name your sheet (e.g., `My Mandarin Tutor SRS`).
+  2. Running `setupSheet` in Step 4 below will automatically create and format all four tabs (`Vocab`, `ReviewLog`, `Settings`, `Feedback`) for you.
+
+---
+
+### Step 4: Install & Deploy the Google Apps Script Backend
+
+1. In your newly copied/created Google Sheet, open the top menu and click **Extensions → Apps Script**.
+2. In the Apps Script editor (`Code.gs`), delete the placeholder `function myFunction() {}` block.
+3. Open [`apps-script/Code.gs`](./apps-script/Code.gs) from your forked repository, copy the **entire file**, paste it into `Code.gs` in Apps Script, and click **Save (💾)** (`Ctrl+S` / `Cmd+S`).
+4. **Configure Script Properties (keeps your secrets off GitHub and out of Sheet cells):**
    - In the left sidebar of Apps Script, click **Project Settings (⚙️)**.
-   - Scroll to the bottom section **Script Properties** and click **Add script property**.
-   - Add these **two exact property names**:
-     - **`GEMINI_API_KEY`** → paste your `AIza...` key from Step 1.
-     - **`BACKEND_SECRET`** → invent any secret password/passphrase (for example, `taiwan-mandarin-secret-9876`). You will enter this same passphrase in the web app so only you can access your Sheet.
+   - Scroll to **Script Properties** and click **Add script property**.
+   - Add these **two exact properties**:
+     | Property | Value |
+     | --- | --- |
+     | `GEMINI_API_KEY` | Your `AIza...` key from Step 2 |
+     | `BACKEND_SECRET` | Any strong passphrase you invent (e.g., `my-taiwan-tutor-secret-2026`) |
    - Click **Save script properties**.
-5. Initialize the Sheet tabs once:
+5. **Initialize & Authorize the Script (one-time):**
    - Click **Editor (`< >`)** in the left sidebar to return to `Code.gs`.
-   - In the top toolbar dropdown (next to **Debug**), select **`setupSheet`** and click **Run**.
-   - Google will ask you to authorize your script: click **Review permissions** → choose your Google account → click **Advanced** → **Go to Untitled project (unsafe)** *(this warning appears because you wrote/pasted the script yourself)* → click **Allow**.
-   - Check your Google Sheet: you will now see three formatted tabs: **`Vocab`**, **`ReviewLog`**, and **`Settings`**.
-6. Deploy as a Web App:
-   - In the top right of Apps Script, click **Deploy → New deployment**.
+   - In the top toolbar function dropdown (next to **Debug**), select **`setupSheet`** and click **Run**.
+   - When prompted to authorize: click **Review permissions** → select your Google account → click **Advanced** → **Go to Untitled project (unsafe)** *(Google shows this warning for personal self-installed scripts)* → click **Allow**.
+   - Confirm your Google Sheet now has all 4 formatted tabs: **`Vocab`**, **`ReviewLog`**, **`Settings`**, and **`Feedback`**.
+6. **Deploy as a Web App:**
+   - Click **Deploy → New deployment** (top right).
    - Click the gear icon (**⚙️**) next to **Select type** and choose **Web app**.
    - Set **Execute as:** `Me`
-   - Set **Who has access:** `Anyone` *(Why `Anyone`? This allows the browser app to send `POST` requests without Google OAuth popups; `Code.gs` rejects any request that does not carry your `BACKEND_SECRET`.)*
-   - Click **Deploy** and copy the **Web app URL** (`https://script.google.com/macros/s/.../exec`).
+   - Set **Who has access:** `Anyone`
+     > *Why `Anyone`?* This allows your phone's browser to send `POST` requests without Google OAuth popups. Every `doPost` call in `Code.gs` immediately verifies your `BACKEND_SECRET` and rejects unauthorized requests.
+   - Click **Deploy** and copy the generated **Web app URL** (`https://script.google.com/macros/s/.../exec`).
 
-### Step 3: Connect the Web App on Your Phone
-1. Open **[https://jchang504.github.io/tutor/](https://jchang504.github.io/tutor/)** in **Chrome** on Android (or Safari on iPhone / Chrome on desktop).
-   - *Optional:* Tap Chrome's menu (**⋮**) → **Add to Home screen / Install app** so it launches full-screen like a native app.
-2. Tap **Settings** in the top right and fill in:
-   - **Google Apps Script Web App URL:** paste the `https://script.google.com/macros/s/.../exec` URL from Step 2.
-   - **Personal Backend Secret (`BACKEND_SECRET`):** enter the exact secret passphrase you created in Step 2.
-   - Choose your **Default TOCFL Level** (Level 1 = Beginner, Level 2 = Basic, Level 3 = Intermediate, etc.) and **Tutor Voice**.
-3. Tap **Test Sheet Connection** (you should see *"Connected!"*) and then tap **Save Settings**.
+---
 
-### Step 4: Add Vocabulary & Start Practicing
-You have two easy ways to populate vocabulary—and you can combine both:
+### Step 5: Connect the Web App on Your Phone
+
+1. Open your GitHub Pages URL (`https://<your-username>.github.io/<repo-name>/`) in **Chrome** on Android (or Safari on iOS / Chrome on desktop).
+   - *Tip:* Tap Chrome's menu (**⋮**) → **Add to Home screen / Install app** so it opens full-screen like a native app.
+2. Tap **Settings** (top right) and fill in:
+   - **Google Apps Script Web App URL (`/exec`):** Paste your Web app URL from Step 4.
+   - **Personal Backend Secret (`BACKEND_SECRET`):** Enter the exact passphrase you set in Script Properties in Step 4.
+   - Leave **Optional: Direct Gemini API Key** blank (the app fetches your key securely from your authenticated Apps Script backend).
+   - Pick your preferred **Study Mode** (`Mixed` or `New Words Only`), **Default TOCFL Level**, **Tutor Voice**, **Gemini Live Voice Model**, and **Audio Routing Mode** (`Bluetooth Call / HFP` is recommended for best speech recognition in cars and earbuds).
+3. Tap **Test Sheet Connection** — you should see a green **"Connected"** confirmation — then tap **Save Settings**.
+
+---
+
+### Step 6: Populate Your Vocabulary Deck
+
+You can populate your Sheet using any combination of these methods:
 
 - **Option A — Automatic Taiwan TOCFL Vocabulary (Zero Files Needed):**
-  - Simply tap **Start Driving Session**! Whenever your Sheet needs new words, it automatically pulls high-frequency spoken Taiwanese Mandarin vocabulary for your chosen TOCFL level from [`PSeitz/tocfl`](https://github.com/PSeitz/tocfl) (sorted by spoken frequency) and generates natural Mandarin + English sentences.
-  - Or tap **Vocab** in the top bar → scroll to **2. Supplement from Official Taiwan NAER / TOCFL Dataset** → choose a TOCFL Level and word count → tap **Pull TOCFL Words** to pre-load words into your Sheet ahead of time.
-- **Option B — Import Your Own AnkiDroid / Hanping Word List:**
-  - Export your deck from Anki / AnkiDroid as **Notes in Plain Text (`.txt`)** (check **Include tags** if you want to filter by a tag) or export a CSV/TSV word list from Hanping Chinese Dictionary.
-  - Tap **Vocab** in the top bar → select your `.txt` / `.csv` file → optionally pick a tag filter → tap **Import Filtered Notes & Pre-Generate Sentences**.
-  - You can also simply type or paste Traditional Chinese words directly into the `Vocab` tab of your Google Sheet (put a unique ID in column `A`, Traditional Chinese in column `B`, Pinyin in column `D`, English meaning in column `F`, and `new` in column `K` `status`, then click **Mandarin Tutor → Generate Missing Mandarin -> English Sentences** in your Google Sheet's top menu).
+  - Tap the central **START** circle! Whenever your `Vocab` tab needs new words, the backend automatically pulls high-frequency spoken Taiwanese Mandarin vocabulary for your selected TOCFL level from [`PSeitz/tocfl`](https://github.com/PSeitz/tocfl) and generates natural Mandarin → English practice sentences.
+  - Or open **Settings → Sync Vocab (Anki / TOCFL)** → **Pull TOCFL Words** to pre-load words ahead of time.
+- **Option B — Import Your Own Anki / AnkiDroid or Hanping Word List:**
+  - Export your deck from Anki / AnkiDroid as **Notes in Plain Text (`.txt`)** (check **Include tags** if you want to filter by tag), or export a CSV/TSV word list from Hanping Chinese Dictionary.
+  - Open **Settings → Sync Vocab (Anki / TOCFL)** → select your `.txt` / `.csv` file → optionally pick a tag filter → tap **Import Filtered Notes & Pre-Generate Sentences**.
+- **Option C — Add Words Manually in Google Sheets:**
+  - Add rows directly to the `Vocab` tab (fill `id`, `traditional`, `pinyin`, `english_gloss`, and set `status` = `new`), then refresh your Sheet and click **Mandarin Tutor → Generate Missing Mandarin -> English Sentences** from the custom menu bar.
 
 ---
 
-## How a Practice Session Works
+## Using the App Hands-Free
 
-1. **Translate the English Prompt:** The tutor reads an English sentence at normal speed and invites you to translate it into Mandarin. The target word is masked (`•••`) on screen so you recall it by ear.
-2. **Native-Speaker Coaching Loop:**
-   - If you use a valid synonym (e.g., `平常` when the target card is `經常`), the tutor affirms your natural sentence and nudges you to try today's target synonym **without** spoiling its pronunciation or docking your score.
-   - If any tone, pronunciation, measure word, or grammar sounds non-native—or if you use an English word—the tutor points out the specific fix and waits for you to say the **complete corrected sentence** before moving on. *(Corrections on words other than the target word never hurt your FSRS score for the target word!)*
-3. **Follow-Up Question:** Once your translation is natural, the tutor asks **one** everyday follow-up question in Mandarin (naturally incorporating the target word) and coaches your spoken answer until natural, then responds with a brief acknowledgment and advances to the next word.
-4. **Hands-Free Controls:**
-   - **Car Steering Wheel / Earbuds:** **Next** skips to the next word; **Previous** restarts the current word from the beginning; **Play/Pause** pauses or resumes.
-   - **On-Screen Buttons:** **✓ Done Speaking** (or tapping the central **VOICE** orb) commits your turn immediately; **Repeat** replays only the tutor's last prompt; **Hint** asks for a clue; **Skip** moves to the next word.
-   - **Spoken Commands:** Say `"再說一次"` / `"Repeat"` to hear the last prompt again, `"跳過"` / `"下一題"` to skip, `"暫停"` to pause, or `"結束練習"` to end the session.
+1. **Start / Pause:** Tap the oversized central **START** orb to start or pause/resume.
+2. **Translate & Coach:** The tutor reads the English prompt at normal speed while the target word stays masked (`•••`). Speak your Mandarin translation naturally; tap the masked bar if you want to peek.
+3. **Follow-Up Question:** Once your full translation is natural and accurate, the tutor asks one everyday follow-up question in Mandarin, coaches your answer, then advances to the next word automatically while grading in the background.
+4. **Controls:**
+   - **Car Steering Wheel / Earbuds:** **Back** = repeat last prompt · **Forward** = skip word · **Play/Pause** = pause/resume.
+   - **Bottom Bar:** **Repeat** (replay tutor's last prompt) · **Blackout** (pure-black OLED screen saver that keeps Chrome's mic live on Android 14–16; double-tap anywhere to wake) · **End** (stop session and release mic).
+   - **Spoken Commands:** `"再說一次"` / `"Repeat"`, `"再說一次英文"`, `"跳過"` / `"Skip"`, `"暫停"` / `"Pause"`, `"結束練習"` / `"End session"`, or `"Send feedback"` (dictates feedback into your Sheet's `Feedback` tab after a spoken confirmation prompt).
 
 ---
 
-## Optional: Host Your Own GitHub Pages Copy
-1. Fork this repository on GitHub.
-2. Go to your fork's **Settings → Pages** and set **Build and deployment → Source** to **Deploy from a branch**, selecting **`gh-pages`** and **`/ (root)`**.
-3. Open `https://<your-github-username>.github.io/<repo-name>/` and follow Steps 1–4 above.
+## Modifying & Customizing Your Personal Copy
 
-### Updating `Code.gs` Later
-If you ever paste an updated version of [`apps-script/Code.gs`](./apps-script/Code.gs) into your Apps Script project:
-1. Click **Save (💾)** in Apps Script.
-2. Click **Deploy → Manage deployments** → click the **Edit (✏️)** icon → change **Version** to **`New version`** → click **Deploy** *(this updates your live script while keeping your Web App URL unchanged)*.
+This project has **no build step, bundler, or npm dependencies**—it is pure HTML, CSS, ES modules, and Google Apps Script, so you can edit and deploy changes directly.
+
+### Project Structure
+
+| File | Responsibility |
+| --- | --- |
+| [`index.html`](./index.html) | Single-screen driving cockpit UI, Settings drawer, Vocab Sync drawer, Feedback & Debug Log drawers, and Service Worker registration |
+| [`index.css`](./index.css) | Mobile-first zero-scroll layout, voice orb states, and OLED Blackout styling |
+| [`app.js`](./app.js) | App controller, Google Apps Script RPC client, background AI transcript grading (`gradeWordTranscriptWithFlash`), next-sentence pre-generation, MediaSession & Wake Lock |
+| [`live-audio.js`](./live-audio.js) | Gemini Live WebSocket engine, 50ms AudioWorklet PCM capture, adaptive car/HFP VAD, background next-word socket pre-warming, Taiwanese Mandarin tutor system prompt (`buildWordSystemInstruction`), and voice feedback flow |
+| [`fsrs.js`](./fsrs.js) | FSRS v5 spaced repetition scheduler & deterministic score-to-interval math |
+| [`pinyin-utils.js`](./pinyin-utils.js) | Numbered Pinyin → tone marks (`ā á ǎ à`) and per-character tone breakdown helper |
+| [`debug-logger.js`](./debug-logger.js) | Persistent 400-event diagnostic log buffer (auto-redacts API keys, secrets, and GAS URLs) and `APP_VERSION` |
+| [`sw.js`](./sw.js) | Service Worker cache versioning and automatic reload on new versions |
+| [`apps-script/Code.gs`](./apps-script/Code.gs) | Google Sheets + Apps Script backend (`doPost` RPC router, FSRS persistence, TOCFL puller, Anki/Hanping importer, batch sentence generator, Feedback queue) |
+
+### Local Development Workflow
+
+1. **Clone your fork locally:**
+   ```bash
+   git clone https://github.com/<your-username>/<repo-name>.git
+   cd <repo-name>
+   git checkout gh-pages
+   ```
+2. **Run a local static server** (required for ES modules & microphone access on `localhost`):
+   ```bash
+   python3 -m http.server 8000
+   # or: npx serve .
+   ```
+   Open `http://localhost:8000` in Chrome to test.
+3. **Syntax-check your edits** with Node.js:
+   ```bash
+   node --check app.js && node --check live-audio.js && node --check debug-logger.js && node --check sw.js
+   ```
+4. **Bump the cache version whenever you edit frontend files** so mobile PWA installs immediately pick up your update:
+   - Increment `APP_VERSION` in [`debug-logger.js`](./debug-logger.js) (e.g., `v43` → `v44`).
+   - Increment `CACHE_NAME` and `?v=XX` entries in [`sw.js`](./sw.js).
+   - Update `?v=XX` query strings in [`index.html`](./index.html), [`app.js`](./app.js), and [`live-audio.js`](./live-audio.js).
+5. **Deploy frontend changes** by pushing to `gh-pages`:
+   ```bash
+   git add -A
+   git commit -m "Describe your change"
+   git push origin gh-pages
+   ```
+   GitHub Pages updates automatically within ~1 minute.
+
+### Updating `apps-script/Code.gs` After Editing Backend Code
+
+Whenever you modify [`apps-script/Code.gs`](./apps-script/Code.gs):
+1. Paste the updated code into your Apps Script project and click **Save (💾)**.
+2. Click **Deploy → Manage deployments** → click the **Edit (✏️)** icon on your active Web App deployment.
+3. Change **Version** to **`New version`** and click **Deploy**.  
+   *(Always edit the existing deployment rather than creating a new deployment so your `/exec` URL stays the same and you don't need to re-enter it on your phone.)*
+
+### Pulling Future Updates from Upstream (Optional)
+
+If you want to merge future improvements from the original repository into your fork:
+```bash
+git remote add upstream https://github.com/jchang504/tutor.git
+git fetch upstream
+git merge upstream/gh-pages
+```
+
+---
+
+## Privacy & Security Model
+
+- **Zero Secrets in GitHub:** Neither the frontend repo nor the blank template Sheet contains any API keys, backend secrets, Apps Script URLs, or personal study records.
+- **Browser-Local Credentials:** Your Apps Script Web App URL and `BACKEND_SECRET` are stored only in your own device's `localStorage` and are automatically redacted in exported **Logs**.
+- **Server-Side API Key:** Your `GEMINI_API_KEY` lives in your private Google Apps Script **Script Properties** and is only returned to requests presenting your matching `BACKEND_SECRET`.
