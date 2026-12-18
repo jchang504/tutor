@@ -128,8 +128,8 @@ You can populate your Sheet using any combination of these methods:
 - **Option A — Automatic Taiwan TOCFL Vocabulary (Zero Files Needed):**
   - Tap the central **START** circle! Whenever your `Vocab` tab needs new words, the backend automatically pulls high-frequency spoken Taiwanese Mandarin vocabulary for your selected TOCFL level from [`PSeitz/tocfl`](https://github.com/PSeitz/tocfl) and generates natural Mandarin → English practice sentences.
   - Or open **Settings → Sync Vocab (Anki / TOCFL)** → **Pull TOCFL Words** to pre-load words ahead of time.
-- **Option B — Import Your Own Anki / AnkiDroid or Hanping Word List:**
-  - Export your deck from Anki / AnkiDroid as **Notes in Plain Text (`.txt`)** (check **Include tags** if you want to filter by tag), or export a CSV/TSV word list from Hanping Chinese Dictionary.
+- **Option B — Import Your Own Anki / AnkiDroid Word List:**
+  - Export your deck from Anki / AnkiDroid as **Notes in Plain Text (`.txt`)** (check **Include tags** if you want to filter by tag), or prepare a tab/comma-separated `.txt`/`.csv` word list.
   - Open **Settings → Sync Vocab (Anki / TOCFL)** → select your `.txt` / `.csv` file → optionally pick a tag filter → tap **Import Filtered Notes & Pre-Generate Sentences**.
 - **Option C — Add Words Manually in Google Sheets:**
   - Add rows directly to the `Vocab` tab (fill `id`, `traditional`, `pinyin`, `english_gloss`, and set `status` = `new`), then refresh your Sheet and click **Mandarin Tutor → Generate Missing Mandarin -> English Sentences** from the custom menu bar.
@@ -164,7 +164,7 @@ This project has **no build step, bundler, or npm dependencies**—it is pure HT
 | [`pinyin-utils.js`](./pinyin-utils.js) | Numbered Pinyin → tone marks (`ā á ǎ à`) and per-character tone breakdown helper |
 | [`debug-logger.js`](./debug-logger.js) | Persistent 400-event diagnostic log buffer (auto-redacts API keys, secrets, and GAS URLs) and `APP_VERSION` |
 | [`sw.js`](./sw.js) | Service Worker cache versioning and automatic reload on new versions |
-| [`apps-script/Code.gs`](./apps-script/Code.gs) | Google Sheets + Apps Script backend (`doPost` RPC router, FSRS persistence, TOCFL puller, Anki/Hanping importer, batch sentence generator, Feedback queue) |
+| [`apps-script/Code.gs`](./apps-script/Code.gs) | Google Sheets + Apps Script backend (`doPost` RPC router, FSRS persistence, TOCFL puller, Anki/CSV importer, batch sentence generator, Feedback queue) |
 
 ### Local Development Workflow
 
