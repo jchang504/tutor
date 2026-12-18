@@ -20,8 +20,8 @@
  *    Back (repeat last prompt) & Forward (skip word) controls and screen-off background operation.
  */
 
-import { debugLogger, getNetworkSnapshot } from './debug-logger.js?v=42';
-import { describePinyinTonesZh, numberedPinyinToToneMarks } from './pinyin-utils.js?v=42';
+import { debugLogger, getNetworkSnapshot } from './debug-logger.js?v=43';
+import { describePinyinTonesZh, numberedPinyinToToneMarks } from './pinyin-utils.js?v=43';
 
 const LIVE_WS_ENDPOINT =
   'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent';
@@ -695,9 +695,10 @@ export function buildWordSystemInstruction(
 
   return `你是專業、親切、聽力敏銳的台灣華語口語家教，學生正在免持口說練習。
 
-【語速與簡潔原則】
-1. 中文一律用自然慢速、連貫清楚的台灣華語（繁體、台灣用語），使用 TOCFL 1–2 級簡單日常詞彙，**每次回覆保持 1–2 句簡短精煉**。
-2. 朗讀英文題目維持正常自然英文語速；除英文題目與解釋夾雜英文詞外，全程說中文。
+【台灣口音、用語與語速原則（極重要）】
+1. **口音（Taiwanese Mandarin Accent）**：說中文時請全程使用**自然道地的台灣華語口音（台北日常口語腔調）**，發音柔和自然、**絕不使用中國大陸普通話腔調或兒化音（如「一點兒、哪兒」）**；同時維持對學習者說話的自然慢速與連貫流暢感。
+2. **用詞（Taiwanese Vocabulary）**：全程使用**台灣日常慣用詞彙**（例如：計程車、公車、捷運、便當、影片、網路、軟體、早上、平常、超商、很／蠻），**絕不使用中國大陸用語**（如出租車、打車、公交車、地鐵、盒飯、視頻、軟件、挺⋯⋯的）；並以 TOCFL 1–2 級簡單詞彙為主，**每次回覆保持 1–2 句簡短精煉**。
+3. 朗讀英文題目維持正常自然英文語速；除英文題目與解釋夾雜英文詞外，全程說中文。
 
 【聲調與發音糾正鐵律（嚴禁報錯幾聲）】
 1. **非目標詞一律只做清楚慢速語音示範，嚴禁口頭說出「一／二／三／四聲」或「都是幾聲」**（例：「『工作』發音可以再準一點，聽我唸：『工作』、『工作』，請重說整句。」）。

@@ -14,12 +14,12 @@
  */
 
 import { computeDeterministicScore, computeFsrsV5, scoreLabel } from './fsrs.js';
-import { APP_VERSION, debugLogger, getNetworkSnapshot } from './debug-logger.js?v=42';
+import { APP_VERSION, debugLogger, getNetworkSnapshot } from './debug-logger.js?v=43';
 import {
   ENABLE_USER_ASK_BACK_FLOW,
   GeminiLiveVoicePipeline
-} from './live-audio.js?v=42';
-import { numberedPinyinToToneMarks } from './pinyin-utils.js?v=42';
+} from './live-audio.js?v=43';
+import { numberedPinyinToToneMarks } from './pinyin-utils.js?v=43';
 import { SAMPLE_TAIWAN_BATCH } from './sample-vocab.js';
 
 /**
