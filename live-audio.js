@@ -20,8 +20,8 @@
  *    Back (repeat last prompt) & Forward (skip word) controls and screen-off background operation.
  */
 
-import { debugLogger, getNetworkSnapshot } from './debug-logger.js?v=43';
-import { describePinyinTonesZh, numberedPinyinToToneMarks } from './pinyin-utils.js?v=43';
+import { debugLogger, getNetworkSnapshot } from './debug-logger.js?v=44';
+import { describePinyinTonesZh, numberedPinyinToToneMarks } from './pinyin-utils.js?v=44';
 
 const LIVE_WS_ENDPOINT =
   'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent';
@@ -713,7 +713,7 @@ export function buildWordSystemInstruction(
 
 【流程（嚴格依序）】
 - **階段一（英文題目 → 嚴格把關翻譯直到全對）**：
-  1. 開場直接用正常英文唸出："${word.english_prompt}"，再慢速說：「請試著把這句話翻成中文。」（勿唸目標詞或參考句）。
+  1. 開場直接用正常自然英文語速清楚唸出："${word.english_prompt}"，唸完英文後直接停下來等待學生翻成中文（不要加「請試著把這句話翻成中文」或任何中文提示，也勿唸目標詞或參考句）。
   2. 嚴格以台灣母語者標準檢查發音、聲調、語法、自然度與是否正確使用目標詞「${word.traditional}」（允許自然同義措辭差異）。夾雜英文則教台灣華語說法並請重說整句。
   3. 局部錯誤只針對該詞／發音示範、勿洩漏整句；整體語法錯或主動求答案才示範「${referenceMandarin}」。用近義詞（如目標「這樣子」說成「這樣」）時先肯定再用不劇透提示引導換詞，絕不直接唸出「${word.traditional}」。
   4. **只要有任何糾正或提示，必須請學生重說完整句並立刻停下等待，絕不可同輪進入階段二**；只唸單詞也請他連成整句重說，直到完全自然正確。
@@ -773,6 +773,8 @@ export class GeminiLiveVoicePipeline {
     this._lastAnchorPosSyncPerfMs = 0;
     this.prewarmed = null;
     this.lastChimePerfMs = 0;
+    this._restAsrSeq = 0;
+    this._restAsrAbortController = null;
 
     // Default Audio Routing: Bluetooth Call / Car Mic & Earbuds (`bluetooth_hfp`, AEC/NS/AGC=true)
     // for phone-call-grade car overhead mic / earbud noise cancellation and optimal speech recognition.
@@ -2372,17 +2374,19 @@ export class GeminiLiveVoicePipeline {
     const rttMs = typeof netNow?.rttMs === 'number' ? netNow.rttMs : 0;
     const isSlowCellular =
       rttMs >= 250 || netNow?.eff === '3g' || netNow?.eff === '2g' || netNow?.eff === 'slow-2g';
-    const rttExtraMs = isSlowCellular ? Math.min(1800, Math.max(450, Math.round(rttMs * 3))) : 0;
+    // Smooth RTT padding starting at rtt>=100ms prevents false timeouts on 4G jitter (rtt=150-250ms)
+    const rttExtraMs =
+      rttMs >= 100 ? Math.min(2000, Math.round(rttMs * 4)) : isSlowCellular ? 800 : 0;
     const modelStr = String(this.activeModelId || '').toLowerCase();
     const isFastLiveModel =
       modelStr.includes('3.1') || modelStr.includes('3.8') || modelStr.includes('gemini-4');
 
     const recoveryReasonTag = isManualDone ? 'manual_done_no_reply' : 'no_reply_auto_continue';
     const recoveryWaitMs = isManualDone
-      ? (isFastLiveModel ? 1300 : 1600) + Math.round(rttExtraMs * 0.5)
+      ? (isFastLiveModel ? 1500 : 1800) + Math.round(rttExtraMs * 0.5)
       : hadUserSpeech || liveTranscriptSnapshot
-      ? (isFastLiveModel ? 1600 : 2200) + rttExtraMs
-      : 1600 + Math.round(rttExtraMs * 0.5);
+      ? (isFastLiveModel ? 2100 : 2500) + rttExtraMs
+      : 1800 + Math.round(rttExtraMs * 0.5);
 
     debugLogger.log('info', 'user_turn_committed', `Committed user turn (${reason})`, {
       expect: this.turnExpectation,
@@ -2438,18 +2442,28 @@ export class GeminiLiveVoicePipeline {
     }
   }
 
+  _cancelInFlightRestAsr(reason = 'cancelled') {
+    this._restAsrSeq = (this._restAsrSeq || 0) + 1;
+    if (this._restAsrAbortController) {
+      try {
+        this._restAsrAbortController.abort(new Error(reason));
+      } catch (_) {}
+      this._restAsrAbortController = null;
+    }
+  }
+
   /**
    * Deterministic recovery when `audioStreamEnd` stalls on the server, hits a cellular dead spot,
    * or when the user taps "Done Speaking" while waiting on a stalled turn:
    * 1. If Mandarin speech WAS transcribed (`committedTurn.text.trim()`), advances via `Case 2A`
    *    (`clientContent` with `turnComplete: true`) on a clean socket.
    * 2. If audible speech was recorded locally (`lastCommittedPcmChunks`) with ZERO server ASR text
-   *    (`utteranceReplayAttempts < 1`), automatically replays the recorded 16kHz PCM audio on a
-   *    fresh socket (`Case 2B`) so the driver does NOT have to repeat themselves!
+   *    (`utteranceReplayAttempts < 1`), races fast REST WAV transcription against the live socket
+   *    and falls back to paced WebSocket replay (`Case 2B`) if needed.
    * 3. If replay was already attempted and still produced 0 ASR text (e.g. wind/cough), refreshes
    *    the socket (`Case 3`) while keeping local mic capture live so the next attempt is heard cleanly.
    */
-  async _transcribeBufferedPcmWithRest(pcmChunks = []) {
+  async _transcribeBufferedPcmWithRest(pcmChunks = [], externalSignal = null) {
     const apiKey = (this.lastLiveConfig && this.lastLiveConfig.apiKey ? this.lastLiveConfig.apiKey : '').trim();
     if (!apiKey || typeof fetch !== 'function' || !Array.isArray(pcmChunks) || pcmChunks.length < 8) {
       return { ok: false, error: 'rest_asr_unavailable' };
@@ -2467,8 +2481,8 @@ export class GeminiLiveVoicePipeline {
     }
 
     const startMs = performance.now();
-    // Try `gemini-flash-lite-latest` FIRST (fast & reliable over cellular) before `gemini-2.5-flash`
-    const models = ['models/gemini-flash-lite-latest', 'models/gemini-2.5-flash'];
+    // Try `gemini-flash-lite-latest` FIRST, then `gemini-3.1-flash-lite-preview` (avoiding retired 2.5-flash 404)
+    const models = ['models/gemini-flash-lite-latest', 'models/gemini-3.1-flash-lite-preview'];
     const promptText =
       'Transcribe the speaker\'s Taiwanese Mandarin (Traditional Chinese) speech in this audio verbatim. ' +
       'Return ONLY the spoken Traditional Chinese text with normal punctuation (keep any English word the speaker actually said). ' +
@@ -2476,21 +2490,25 @@ export class GeminiLiveVoicePipeline {
 
     const net = getNetworkSnapshot();
     const isSlowNet =
-      (typeof net?.rttMs === 'number' && net.rttMs >= 150) ||
+      (typeof net?.rttMs === 'number' && net.rttMs >= 250) ||
       net?.eff === '3g' ||
       net?.eff === '2g' ||
       net?.eff === 'slow-2g';
-    const timeoutMs = isSlowNet ? 9500 : 6500;
+    const timeoutMs = isSlowNet ? 4200 : 3500;
 
     let lastErr = 'rest_asr_failed';
     for (const modelName of models) {
+      if (externalSignal && externalSignal.aborted) {
+        return { ok: false, aborted: true, error: 'rest_asr_aborted' };
+      }
       const ctrl = new AbortController();
+      const onExternalAbort = () => ctrl.abort(new Error('rest_asr_aborted_by_live'));
+      if (externalSignal) {
+        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+      }
       const timer = setTimeout(() => ctrl.abort(new Error(`rest_asr_timeout (${modelName})`)), timeoutMs);
       try {
         const generationConfig = { temperature: 0 };
-        if (modelName.includes('2.5')) {
-          generationConfig.thinkingConfig = { thinkingBudget: 0 };
-        }
         const resp = await fetch(
           `https://generativelanguage.googleapis.com/v1beta/${modelName}:generateContent?key=${encodeURIComponent(apiKey)}`,
           {
@@ -2546,9 +2564,15 @@ export class GeminiLiveVoicePipeline {
           wavKB
         };
       } catch (err) {
+        if (externalSignal && externalSignal.aborted) {
+          return { ok: false, aborted: true, error: 'rest_asr_aborted' };
+        }
         lastErr = err?.message || String(err);
       } finally {
         clearTimeout(timer);
+        if (externalSignal) {
+          externalSignal.removeEventListener('abort', onExternalAbort);
+        }
       }
     }
     return {
@@ -2642,10 +2666,36 @@ export class GeminiLiveVoicePipeline {
     }
 
     const isManualDoneTrigger = String(triggerReason || '').startsWith('manual_done');
+    // Fast path for brief, low-energy non-speech HFP impulses (e.g. 400ms bump/cough with low avg RMS):
+    // skip the multi-second REST WAV upload and immediately resume listening!
+    const isBriefLowEnergyTransient =
+      !isManualDoneTrigger &&
+      triggerReason !== 'zombie_uplink_stalled' &&
+      this.audioRoutingMode !== 'car_a2dp' &&
+      this.lastCommittedVoicedMs <= 450 &&
+      stats &&
+      stats.rawAvgRms < 0.015;
+
+    if (isBriefLowEnergyTransient) {
+      this.lastCommittedPcmChunks = null;
+      this.pendingCommittedReplayChunks = null;
+      this.utteranceReplayAttempts = 0;
+      debugLogger.log(
+        'info',
+        'brief_transient_fast_relisten',
+        `Skipped REST ASR for brief low-energy impulse (${this.lastCommittedVoicedMs}ms, avgRms=${stats.rawAvgRms}); resuming listening`,
+        { triggerReason, voicedMs: this.lastCommittedVoicedMs, micStats: stats }
+      );
+      this.playChime('relisten');
+      this._beginListeningTurn(null, true);
+      return true;
+    }
+
     const canReplaySavedAudio =
       Array.isArray(this.lastCommittedPcmChunks) &&
-      this.lastCommittedPcmChunks.length >= 4 &&
+      this.lastCommittedPcmChunks.length >= 8 &&
       this.utteranceReplayAttempts < 1 &&
+      triggerReason !== 'replay_no_reply' &&
       (triggerReason === 'zombie_uplink_stalled' ||
         isManualDoneTrigger ||
         Boolean(stats && stats.rawMaxRms >= 0.055 && this.lastCommittedVoicedMs >= 300));
@@ -2662,7 +2712,7 @@ export class GeminiLiveVoicePipeline {
       debugLogger.log(
         'warn',
         'wedged_asr_socket_refresh',
-        `Audible speech produced 0 ASR text (${triggerReason}); recovering ${savedChunks.length} buffered chunks`,
+        `Audible speech produced 0 ASR text (${triggerReason}); racing REST ASR for ${savedChunks.length} buffered chunks`,
         {
           triggerReason,
           replayChunks: savedChunks.length,
@@ -2675,16 +2725,33 @@ export class GeminiLiveVoicePipeline {
       );
 
       this.listeningForUser = false;
-      this.isReconnecting = true;
-      this._closeRawSocketOnly();
+      this._cancelInFlightRestAsr('starting_new_rest_asr');
+      const restSeq = this._restAsrSeq;
+      const restCtrl = new AbortController();
+      this._restAsrAbortController = restCtrl;
+
+      // Keep the Live WebSocket open while REST races it (only tear down immediately on confirmed zombie TCP uplink)
+      if (triggerReason === 'zombie_uplink_stalled') {
+        this._closeRawSocketOnly();
+      }
       this._emitState('connecting', 'Processing your Mandarin...');
 
-      // Try fast deterministic REST WAV transcription FIRST so Live VAD hiccups never block the conversation;
-      // fall back to paced Case 2B WebSocket audio replay if REST is unavailable!
-      this._transcribeBufferedPcmWithRest(savedChunks)
+      // Race fast deterministic REST WAV transcription against the still-open Live WebSocket;
+      // if Live replies first, `_markTutorTurnStartedFromServer` aborts `restCtrl` with zero stall!
+      this._transcribeBufferedPcmWithRest(savedChunks, restCtrl.signal)
         .then((restRes) => {
-          if (!this.isActive || this.wordTerminalActionLocked || this.pendingActionAfterPlayback) {
-            this.isReconnecting = false;
+          if (this._restAsrAbortController === restCtrl) {
+            this._restAsrAbortController = null;
+          }
+          if (
+            restSeq !== this._restAsrSeq ||
+            (restRes && restRes.aborted) ||
+            this.serverAckedCurrentUserTurn ||
+            this.tutorTurnActive ||
+            !this.isActive ||
+            this.wordTerminalActionLocked ||
+            this.pendingActionAfterPlayback
+          ) {
             return null;
           }
           if (restRes && restRes.ok && restRes.transcript) {
@@ -2693,7 +2760,7 @@ export class GeminiLiveVoicePipeline {
             this.pendingCommittedReplayChunks = null;
             const fbRestTrigger = detectVoiceFeedbackTrigger(restRes.transcript);
             if (fbRestTrigger.matched) {
-              this.isReconnecting = false;
+              this._closeRawSocketOnly();
               debugLogger.log(
                 'info',
                 'rest_asr_fallback_succeeded',
@@ -2722,6 +2789,8 @@ export class GeminiLiveVoicePipeline {
                 model: restRes.model
               }
             );
+            this.isReconnecting = true;
+            this._closeRawSocketOnly();
             this.tutorTurnActive = true;
             this._emitState('connecting', 'Tutor responding...');
             return this._openSocketWithFallbacks(this.currentWord, this.lastLiveConfig, true, 0);
@@ -2759,6 +2828,10 @@ export class GeminiLiveVoicePipeline {
             }
             this.playChime('relisten');
             this._beginListeningTurn('Didn’t catch that — please say that again', true);
+            if (this.ws && this.ws.readyState === WebSocket.OPEN && this.wsSetupCompleted) {
+              return null;
+            }
+            this.isReconnecting = true;
             return this._openSocketWithFallbacks(
               this.currentWord,
               this.lastLiveConfig,
@@ -2767,7 +2840,7 @@ export class GeminiLiveVoicePipeline {
             );
           }
 
-          // REST unavailable / timed out -> log why and fall back to paced Case 2B WebSocket PCM replay
+          // REST unavailable / timed out -> close stalled socket and fall back to paced Case 2B WebSocket PCM replay
           debugLogger.log(
             'warn',
             'rest_asr_fallback_failed',
@@ -2779,6 +2852,8 @@ export class GeminiLiveVoicePipeline {
               net: getNetworkSnapshot()
             }
           );
+          this.isReconnecting = true;
+          this._closeRawSocketOnly();
           this.pendingCommittedReplayChunks = savedChunks;
           this._emitState('connecting', 'Resending your speech...');
           return this._openSocketWithFallbacks(
@@ -3434,7 +3509,7 @@ export class GeminiLiveVoicePipeline {
       this.prewarmed.ws &&
       (this.prewarmed.ws.readyState === WebSocket.OPEN ||
         this.prewarmed.ws.readyState === WebSocket.CONNECTING) &&
-      Date.now() - this.prewarmed.createdAt < 75000
+      Date.now() - this.prewarmed.createdAt < 40000
     ) {
       return;
     }
@@ -3568,7 +3643,7 @@ export class GeminiLiveVoicePipeline {
       entry.voiceName === voiceName &&
       entry.ws &&
       (entry.ws.readyState === WebSocket.OPEN || entry.ws.readyState === WebSocket.CONNECTING) &&
-      Date.now() - entry.createdAt < 90000;
+      Date.now() - entry.createdAt < 45000;
 
     if (!isUsable) {
       this.discardPrewarmedSocket('mismatch_or_stale');
@@ -3705,7 +3780,7 @@ export class GeminiLiveVoicePipeline {
     this.turnCommitPerfMs = performance.now();
     this._emitState('speaking', 'Tutor reading English prompt...');
 
-    const kickoffText = `請直接開口清楚說出下面這兩句話（第一句英文請用正常語速唸出來，第二句台灣華語請用對學習者說話的自然慢速唸出來，兩句都必須發出清楚完整的語音，絕對不要省略英文句子）：\n${word.english_prompt} 請試著把這句話翻成中文。`;
+    const kickoffText = `Please read ONLY this English sentence aloud clearly at a natural pace, and nothing else (do not add any Chinese instruction or translation):\n"${word.english_prompt}"`;
     this._sendPromptTurn(ws, modelId, kickoffText, 'phase1_kickoff');
     this._armPhase1KickoffWatchdog(ws, modelId);
   }
@@ -3839,7 +3914,7 @@ export class GeminiLiveVoicePipeline {
         (typeof netSnapInit?.rttMs === 'number' && netSnapInit.rttMs >= 200) ||
         netSnapInit?.eff === '3g' ||
         netSnapInit?.eff === '2g';
-      const setupTimeoutMs = isReconnect ? (slowCellSetup ? 7500 : 5500) : slowCellSetup ? 8500 : 7000;
+      const setupTimeoutMs = slowCellSetup ? 5500 : 4500;
       const setupTimeout = setTimeout(() => {
         if (!setupCompleted) {
           debugLogger.log('warn', 'ws_setup_timeout', `Timeout waiting for setupComplete on ${modelId}`, {
@@ -4275,6 +4350,7 @@ export class GeminiLiveVoicePipeline {
     this.serverAckedCurrentUserTurn = true;
     this.replayInFlight = false;
     this.commandAwaitingReply = false;
+    this._cancelInFlightRestAsr('live_reply_won_race');
     this._clearTurnTimers();
     this.lastCommittedPcmChunks = null;
     this.pendingCommittedReplayChunks = null;
@@ -4569,7 +4645,7 @@ export class GeminiLiveVoicePipeline {
 
             const regenPrompt =
               this.isPhase1InitialTurn && this.currentWord
-                ? `剛才沒有發出語音！請現在直接開口清楚唸出這句英文題目與中文提示（兩句都必須發出清楚聲音）：\n${this.currentWord.english_prompt} 請試著把這句話翻成中文。`
+                ? `No audio was heard! Please read ONLY this English sentence aloud clearly at a natural pace, and nothing else:\n"${this.currentWord.english_prompt}"`
                 : completedTutorText
                 ? `剛才你的回覆沒有發出聲音，學生沒聽到！請現在直接開口把這句話清楚說出來：「${completedTutorText}」`
                 : this.lastTutorPromptRequestText ||
@@ -4622,7 +4698,7 @@ export class GeminiLiveVoicePipeline {
           return;
         }
 
-        // Guard 2: Detect Phase 1 greeting where English sentence was skipped or Chinese instruction truncated
+        // Guard 2: Detect Phase 1 greeting where the English sentence was skipped or severely truncated
         if (
           this.isActive &&
           !this.wordTerminalActionLocked &&
@@ -4633,9 +4709,7 @@ export class GeminiLiveVoicePipeline {
         ) {
           const engPrompt = String(this.currentWord.english_prompt || '').trim();
           const engWords = engPrompt.match(/[A-Za-z0-9']+/g) || [];
-          const minBothSec = Math.min(3.65, Math.max(3.15, 2.35 + engWords.length * 0.19));
-          const compactTutorText = completedTutorText.replace(/\s+/g, '');
-          const hasChineseInstructionEnd = /中文|說說看|怎麼說|翻譯/.test(compactTutorText);
+          const minEnglishSec = Math.min(2.4, Math.max(1.0, 0.55 + engWords.length * 0.14));
           const lowerTranscript = completedTutorText.toLowerCase();
           const matchedEngWords = engWords.filter((w) =>
             lowerTranscript.includes(w.toLowerCase())
@@ -4643,7 +4717,7 @@ export class GeminiLiveVoicePipeline {
           const hasEnglishInTranscript =
             engWords.length === 0 || matchedEngWords >= Math.ceil(engWords.length * 0.5);
 
-          if (audibleSec < minBothSec || !hasChineseInstructionEnd || !hasEnglishInTranscript) {
+          if (audibleSec < minEnglishSec || !hasEnglishInTranscript) {
             this.isPhase1InitialTurn = false;
             this.silentTurnRetries = 1;
             this._commitCompletedTutorTranscriptToTurns();
@@ -4652,11 +4726,10 @@ export class GeminiLiveVoicePipeline {
             debugLogger.log(
               'warn',
               'partial_phase1_audio_autorepeat',
-              'Phase 1 audio was partial or truncated; auto-speaking English prompt clearly',
+              'Phase 1 English audio was partial or truncated; auto-speaking English prompt clearly',
               {
                 audibleSec,
-                minBothSec: Number(minBothSec.toFixed(2)),
-                hasChineseInstructionEnd,
+                minEnglishSec: Number(minEnglishSec.toFixed(2)),
                 hasEnglishInTranscript,
                 spokenText: completedTutorText
               }
@@ -4675,7 +4748,7 @@ export class GeminiLiveVoicePipeline {
               this.listeningForUser = false;
               this.turnCommitPerfMs = performance.now();
               this._emitState('speaking', 'Reading English sentence...');
-              const repeatEngPrompt = `請立刻用正常語速清楚唸出這題的英文句子："${engPrompt}"，接著簡短說：「請翻成中文。」`;
+              const repeatEngPrompt = `Please read ONLY this English sentence aloud clearly at a natural pace, and nothing else:\n"${engPrompt}"`;
               this._sendPromptTurn(
                 this.ws,
                 this.activeModelId,
@@ -5384,11 +5457,11 @@ export class GeminiLiveVoicePipeline {
 
     const repeatInstruction = isBeyondInitialPrompt
       ? `請直接用自然慢速的台灣華語，清楚重複你剛才最後對我說的那句話或問題：「${lastTutorText}」。絕對不要退回第一階段重新唸英文題目，重複完後請維持目前的練習進度繼續等待我回答！`
-      : `請再用正常英文語速與自然慢速台灣華語，清楚重複一次這題的英文句子與提示：\n${this.currentWord.english_prompt} 請試著把這句話翻成中文。`;
+      : `Please read ONLY this English sentence aloud clearly at a natural pace, and nothing else:\n"${this.currentWord.english_prompt}"`;
 
     const fallbackSpeechText = isBeyondInitialPrompt
       ? lastTutorText
-      : `${this.currentWord.english_prompt} 請試著把這句話翻成中文。`;
+      : `${this.currentWord.english_prompt}`;
 
     this.sendTextCommand(repeatInstruction, {
       tag: 'repeat_last_prompt',
@@ -5669,6 +5742,7 @@ export class GeminiLiveVoicePipeline {
   }
 
   closeCurrentWordSocket() {
+    this._cancelInFlightRestAsr('word_socket_closed');
     this._cancelVoiceFeedbackFlow();
     this.intentionalClose = true;
     this.isActive = false;
