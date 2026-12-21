@@ -20,8 +20,8 @@
  *    Back (repeat last prompt) & Forward (skip word) controls and screen-off background operation.
  */
 
-import { debugLogger, getNetworkSnapshot } from './debug-logger.js?v=44';
-import { describePinyinTonesZh, numberedPinyinToToneMarks } from './pinyin-utils.js?v=44';
+import { debugLogger, getNetworkSnapshot } from './debug-logger.js?v=45';
+import { describePinyinTonesZh, numberedPinyinToToneMarks } from './pinyin-utils.js?v=45';
 
 const LIVE_WS_ENDPOINT =
   'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent';
@@ -58,14 +58,15 @@ export function computeAdaptiveCarVadThresholds({
 
   if (!isCarA2dp) {
     // Bluetooth HFP / OS noise-suppressed mic: responsive at quiet floors (~0.021)
-    // and smooth power-domain + jitter guard if car HFP AGC raises cabin noise on the highway
+    // and gentle peak ratio (0.07, capped at 0.032) so loud opening syllables never
+    // cause softer trailing clauses to be misclassified as silence!
     const minSpeechAdd = 0.020 + Math.min(0.012, nf * 0.30);
     const powerStart = Math.sqrt(nf * nf + minSpeechAdd * minSpeechAdd);
     const varStart = nf + Math.max(0.011, jitter * 2.8, nf * 0.35);
     const speechStartThreshold = Math.max(0.020, Math.min(0.075, Math.max(powerStart, varStart)));
     const speechContinueThreshold = Math.max(
-      0.012,
-      Math.min(0.060, Math.max(nf + Math.max(0.008, jitter * 2.0, nf * 0.25), peak * 0.16))
+      0.011,
+      Math.min(0.032, Math.max(nf + Math.max(0.007, jitter * 1.8, nf * 0.25), peak * 0.07))
     );
     return { speechStartThreshold, speechContinueThreshold };
   }
@@ -649,11 +650,11 @@ export function computeSmartSilenceThresholdMs({
     return { thresholdMs: isCleanHfp ? 1650 : 2500, reason: 'short_partial_transcript' };
   }
 
-  // Acoustic fallback when interim/final transcript has not arrived yet
-  if (voicedMs >= (isCleanHfp ? 1450 : 1500)) {
-    return { thresholdMs: isCleanHfp ? 1250 : 2150, reason: 'acoustic_sentence_complete' };
+  // Acoustic fallback when interim/final transcript has not arrived yet (e.g. Gemini 4 Live, which emits ASR after turn end):
+  if (voicedMs >= (isCleanHfp ? 1500 : 1500)) {
+    return { thresholdMs: isCleanHfp ? 1550 : 2150, reason: 'acoustic_sentence_complete' };
   }
-  return { thresholdMs: isCleanHfp ? 1350 : 2500, reason: 'acoustic_short_utterance' };
+  return { thresholdMs: isCleanHfp ? 1750 : 2500, reason: 'acoustic_short_utterance' };
 }
 
 export function buildWordSystemInstruction(
@@ -1996,12 +1997,14 @@ export class GeminiLiveVoicePipeline {
     }
 
     // During a pause BEFORE thresholdMs is reached (50ms frames):
-    // - Frames 1–8 (400ms): send real mic tail so soft trailing syllables / neutral-tone suffixes
-    //   (like `子` in `這樣子`, `了`, `嗎`, `的`) are preserved 100% intact!
-    // - Frames 9–18 (500ms): send clean digital-zero PCM so server ASR emits `inputTranscription` promptly
-    //   while staying well below server `silenceDurationMs` (2000ms) so the server never cuts in early!
-    // - Frames >= 19: hold silence locally (keeping a 300ms pre-roll ring buffer) during longer thinking pauses.
-    if (this.silenceFramesSentInPause < 8) {
+    // - In clean Bluetooth HFP (`!isCarA2dp`), stream real mic audio continuously during the pause
+    //   (HFP noise floor is already ~0.001–0.005) so softer trailing syllables or quiet second clauses
+    //   are NEVER overwritten with digital zeros or dropped before reaching Gemini!
+    // - In noisy raw `car_a2dp`, keep the 400ms real tail + 500ms zero pad + local pre-roll ring buffer.
+    if (!isCarA2dp) {
+      this._recordAndSendAudioChunk(pcm16Base64);
+      this.silenceFramesSentInPause += 1;
+    } else if (this.silenceFramesSentInPause < 8) {
       this._recordAndSendAudioChunk(pcm16Base64);
       this.silenceFramesSentInPause += 1;
     } else if (this.silenceFramesSentInPause < 18) {
@@ -5691,7 +5694,26 @@ export class GeminiLiveVoicePipeline {
 
     const now = this.audioCtx.currentTime;
     if (this.nextPlayTime < now) {
-      this.nextPlayTime = now + 0.02;
+      const net = getNetworkSnapshot();
+      const rttMs = typeof net?.rttMs === 'number' ? net.rttMs : 0;
+      const isDegradedCell =
+        rttMs >= 250 || net?.eff === '3g' || net?.eff === '2g' || net?.eff === 'slow-2g';
+      const isCellular = net?.type === 'cellular' || rttMs >= 100;
+      const isMidTurnUnderrun = this.turnAudioChunks > 0;
+      // Adaptive jitter buffer: prevents Gemini 4 Live's ultra-fast streaming chunks from
+      // stutter-stepping syllable-by-syllable during cellular packet jitter (rtt=150-450ms).
+      const cushionSec = isMidTurnUnderrun
+        ? isDegradedCell
+          ? 0.36
+          : isCellular
+          ? 0.28
+          : 0.18
+        : isDegradedCell
+        ? 0.32
+        : isCellular
+        ? 0.22
+        : 0.10;
+      this.nextPlayTime = now + cushionSec;
     }
 
     src.start(this.nextPlayTime);
