@@ -14,12 +14,12 @@
  */
 
 import { computeDeterministicScore, computeFsrsV5, scoreLabel } from './fsrs.js';
-import { APP_VERSION, debugLogger, getNetworkSnapshot } from './debug-logger.js?v=46';
+import { APP_VERSION, debugLogger, getNetworkSnapshot } from './debug-logger.js?v=47';
 import {
   ENABLE_USER_ASK_BACK_FLOW,
   GeminiLiveVoicePipeline
-} from './live-audio.js?v=46';
-import { numberedPinyinToToneMarks } from './pinyin-utils.js?v=46';
+} from './live-audio.js?v=47';
+import { numberedPinyinToToneMarks } from './pinyin-utils.js?v=47';
 import { SAMPLE_TAIWAN_BATCH } from './sample-vocab.js';
 
 /**
@@ -1849,7 +1849,7 @@ ${prevBlock}
     }
   }
 
-  togglePauseSession(forcePause = null) {
+  async togglePauseSession(forcePause = null) {
     if (!this.sessionActive) return;
     this.sessionPaused = forcePause !== null ? forcePause : !this.sessionPaused;
 
@@ -1860,8 +1860,11 @@ ${prevBlock}
       this._setMediaSessionPlaybackState('paused');
       this.handlePipelineState('paused', 'Tap to resume');
     } else {
+      this.handlePipelineState('connecting', 'Resuming mic & voice...');
       this.pipeline.startMediaSessionAnchor().catch(() => {});
       this._setMediaSessionPlaybackState('playing');
+      await this.pipeline.ensureMicrophoneLive('session_resume');
+      if (!this.sessionActive || this.sessionPaused) return;
       this.launchCurrentWord();
     }
   }
