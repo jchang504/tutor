@@ -20,8 +20,8 @@
  *    Back (repeat last prompt) & Forward (skip word) controls and screen-off background operation.
  */
 
-import { debugLogger, getNetworkSnapshot } from './debug-logger.js?v=47';
-import { describePinyinTonesZh, numberedPinyinToToneMarks } from './pinyin-utils.js?v=47';
+import { debugLogger, getNetworkSnapshot } from './debug-logger.js?v=48';
+import { describePinyinTonesZh, numberedPinyinToToneMarks } from './pinyin-utils.js?v=48';
 
 const LIVE_WS_ENDPOINT =
   'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent';
@@ -3598,21 +3598,24 @@ export class GeminiLiveVoicePipeline {
         osc.start(now);
         osc.stop(now + 0.33);
       } else if (type === 'listen') {
-        // Crisp, friendly rising two-tone (A4 -> D5) signaling "your turn — mic is listening"
-        osc.frequency.setValueAtTime(440.0, now);
-        osc.frequency.setValueAtTime(587.33, now + 0.065);
-        gain.gain.setValueAtTime(0.09, now);
-        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.155);
-        osc.start(now);
-        osc.stop(now + 0.165);
-      } else if (type === 'sent') {
-        // Soft, distinct descending two-tone (C5 -> G4) signaling "VAD detected end of speech — sending"
+        // Clear rising musical 5th (C5 -> G5) signaling "tutor finished — your turn to speak"
         osc.frequency.setValueAtTime(523.25, now);
-        osc.frequency.setValueAtTime(392.0, now + 0.055);
-        gain.gain.setValueAtTime(0.075, now);
-        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.135);
+        osc.frequency.setValueAtTime(783.99, now + 0.08);
+        gain.gain.setValueAtTime(0.14, now);
+        gain.gain.setValueAtTime(0.14, now + 0.09);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.21);
         osc.start(now);
-        osc.stop(now + 0.145);
+        osc.stop(now + 0.22);
+      } else if (type === 'sent') {
+        // Crisp low-mid descending bloop (G4 -> E4) signaling "VAD detected end of speech"
+        this.lastSentChimePerfMs = performance.now();
+        osc.frequency.setValueAtTime(392.0, now);
+        osc.frequency.setValueAtTime(329.63, now + 0.055);
+        gain.gain.setValueAtTime(0.12, now);
+        gain.gain.setValueAtTime(0.12, now + 0.06);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.14);
+        osc.start(now);
+        osc.stop(now + 0.15);
       }
     } catch (_) {}
   }
@@ -4849,7 +4852,7 @@ export class GeminiLiveVoicePipeline {
               debugLogger.log('info', 'reconnect_resume_listening', 'Tutor turn was already complete; resuming user listening', {
                 turnExpectation: this.turnExpectation
               });
-              this._beginListeningTurn(null, true);
+              this._beginListeningTurn(null, true, false);
               settleResolve();
               return;
             }
@@ -4962,7 +4965,7 @@ export class GeminiLiveVoicePipeline {
     return 'Your turn — speak in Mandarin';
   }
 
-  _beginListeningTurn(customLabel = null, skipCooldown = false) {
+  _beginListeningTurn(customLabel = null, skipCooldown = false, playListenChime = true) {
     if (!this.isActive || this.wordTerminalActionLocked) return;
     this.tutorTurnActive = false;
     this.listeningForUser = true;
@@ -5001,7 +5004,7 @@ export class GeminiLiveVoicePipeline {
     const usingEchoCancellation = Boolean(this.activeMicInfo?.echoCancellation);
     const recentlyChimed =
       this.lastChimePerfMs > 0 && performance.now() - this.lastChimePerfMs < 350;
-    const shouldPlayListenChime = !this.feedbackMode && !recentlyChimed;
+    const shouldPlayListenChime = Boolean(playListenChime) && !this.feedbackMode && !recentlyChimed;
     if (shouldPlayListenChime) {
       this.playChime('listen');
     }
@@ -5011,7 +5014,7 @@ export class GeminiLiveVoicePipeline {
         : usingEchoCancellation
         ? 150
         : 280;
-    const minChimeCooldownMs = shouldPlayListenChime ? (usingEchoCancellation ? 190 : 280) : 0;
+    const minChimeCooldownMs = shouldPlayListenChime ? (usingEchoCancellation ? 230 : 300) : 0;
     const effectiveCooldownMs = skipCooldown ? minChimeCooldownMs : Math.max(baseCooldownMs, minChimeCooldownMs);
     this.postPlaybackCooldownUntil = effectiveCooldownMs > 0 ? performance.now() + effectiveCooldownMs : 0;
 
@@ -5529,6 +5532,30 @@ export class GeminiLiveVoicePipeline {
         if (pendingCue) {
           this._executeTerminalCue(pendingCue, 'turn_complete');
           return;
+        }
+
+        // Guard 3: Phase 2/3 dead-end praise auto-advance — if the user already answered the Phase 2
+        // follow-up and the tutor gave pure praise/closing (e.g. `「這樣說就對了！」`) with NO question
+        // and NO retry instruction, the model forgot `"好，我們看下一題！"`. Advance cleanly instead of
+        // sitting in silent deadlock until the 2-minute `1008` inactivity timeout!
+        const userTurnsCount = this.wordTurns.filter((t) => t && t.role === 'user').length;
+        const isPhase2OrLater = (debugLogger.context.phase || 1) >= 2 && userTurnsCount >= 2;
+        if (
+          !ENABLE_USER_ASK_BACK_FLOW &&
+          this.isActive &&
+          !this.wordTerminalActionLocked &&
+          isPhase2OrLater &&
+          completedTutorText
+        ) {
+          const hasQuestion = /[？?]/.test(completedTutorText);
+          const hasRetryOrCorrectionAsk =
+            /再說|再唸|再試|試試看|跟我唸|跟我說|整句|換成|請你|練習|可以說|應該說|不太自然|不太對|聲調|發音|換你問/.test(
+              completedTutorText
+            );
+          if (!hasQuestion && !hasRetryOrCorrectionAsk) {
+            this._executeTerminalCue({ type: 'complete_word' }, 'phase2_deadend_praise_autofinish');
+            return;
+          }
         }
 
         this.turnExpectation = deriveTurnExpectationFromHistory(this.wordTurns);
@@ -6467,7 +6494,7 @@ export class GeminiLiveVoicePipeline {
       const isMidTurnUnderrun = this.turnAudibleChunks > 0 || this.turnInitBufferMs !== null;
       // Adaptive jitter buffer: prevents Gemini 4 Live's ultra-fast streaming chunks from
       // stutter-stepping syllable-by-syllable during cellular packet jitter (rtt=150-450ms).
-      const cushionSec = isMidTurnUnderrun
+      let cushionSec = isMidTurnUnderrun
         ? isDegradedCell
           ? 0.36
           : isCellular
@@ -6478,6 +6505,15 @@ export class GeminiLiveVoicePipeline {
         : isCellular
         ? 0.22
         : 0.10;
+      if (!isMidTurnUnderrun && this.lastSentChimePerfMs > 0) {
+        const sinceSentMs = nowPerf - this.lastSentChimePerfMs;
+        if (sinceSentMs >= 0 && sinceSentMs < 150) {
+          const chimeTailSec = (165 - sinceSentMs) / 1000;
+          if (chimeTailSec > cushionSec) {
+            cushionSec = chimeTailSec;
+          }
+        }
+      }
       if (isMidTurnUnderrun) {
         this.turnPlaybackUnderruns += 1;
       } else {

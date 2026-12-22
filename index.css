@@ -57,13 +57,15 @@ body {
 }
 
 .app-shell {
+  height: 100%;
   height: 100dvh;
+  max-height: 100dvh;
   max-width: 540px;
   margin: 0 auto;
-  padding: max(10px, env(safe-area-inset-top)) 16px max(14px, env(safe-area-inset-bottom));
+  padding: max(8px, env(safe-area-inset-top)) 16px max(12px, env(safe-area-inset-bottom));
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
   overflow: hidden;
 }
 
@@ -192,7 +194,7 @@ body {
   min-height: 0;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
 }
 
 /* Slim Progress & Mode Row */
@@ -278,10 +280,10 @@ body {
   background: linear-gradient(180deg, hsl(220, 17%, 11.5%) 0%, hsl(220, 18%, 9%) 100%);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
-  padding: 13px 16px;
+  padding: 11px 14px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
   box-shadow: inset 0 1px 0 hsla(215, 30%, 95%, 0.04);
 }
 
@@ -346,6 +348,8 @@ body {
 .orb-zone {
   flex: 1;
   min-height: 0;
+  width: 100%;
+  container-type: size;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -355,8 +359,8 @@ body {
 .voice-orb {
   --mic-scale: 1;
   position: relative;
-  width: min(66vw, 37dvh, 272px);
-  height: min(66vw, 37dvh, 272px);
+  width: min(64vw, 94cqh, 256px);
+  height: min(64vw, 94cqh, 256px);
   border-radius: 50%;
   background: radial-gradient(circle at 38% 30%, hsl(162, 26%, 18%) 0%, hsl(220, 20%, 10%) 72%);
   border: 2px solid hsla(162, 62%, 44%, 0.45);
@@ -513,7 +517,7 @@ body {
 }
 
 .footer-action-btn {
-  min-height: 50px;
+  min-height: 46px;
   border-radius: var(--radius-md);
   background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
