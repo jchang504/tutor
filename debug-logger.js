@@ -11,7 +11,7 @@
  *   Markdown diagnostic bundle (`<18KB`) for 1-tap sharing with Gemini.
  */
 
-export const APP_VERSION = 'v45';
+export const APP_VERSION = 'v46';
 const LOG_STORAGE_KEY = 'tw_tutor_debug_logs_v1';
 const LOG_VERSION_KEY = 'tw_tutor_debug_logs_version_v1';
 const MAX_LOG_ENTRIES = 400;
@@ -226,24 +226,26 @@ class DebugLogger {
       const conn =
         navigator.connection || navigator.mozConnection || navigator.webkitConnection || null;
       if (conn && typeof conn.addEventListener === 'function') {
+        const isSnapDegraded = (s) =>
+          !s.online ||
+          (typeof s.rttMs === 'number' && s.rttMs >= 350) ||
+          (typeof s.dlMbps === 'number' && s.dlMbps > 0 && s.dlMbps < 0.8) ||
+          s.eff === '3g' ||
+          s.eff === '2g' ||
+          s.eff === 'slow-2g';
+        const buildNetSig = (s, deg) => {
+          const rttBucket =
+            typeof s.rttMs === 'number' ? Math.min(6, Math.floor(s.rttMs / 150)) : 'na';
+          return `${s.type || ''}:${s.eff || ''}:${deg ? 'deg' : 'ok'}:${rttBucket}`;
+        };
         const initSnap = getNetworkSnapshot();
-        const initDegraded =
-          (typeof initSnap.rttMs === 'number' && initSnap.rttMs >= 450) ||
-          (typeof initSnap.dlMbps === 'number' && initSnap.dlMbps > 0 && initSnap.dlMbps < 0.8) ||
-          initSnap.eff === '2g' ||
-          initSnap.eff === 'slow-2g';
-        this._lastNetSig = `${initSnap.type || ''}:${initSnap.eff || ''}:${initDegraded ? 'deg' : 'ok'}`;
+        this._lastNetSig = buildNetSig(initSnap, isSnapDegraded(initSnap));
 
         conn.addEventListener('change', () => {
           if (this.context.connectionState === 'idle') return;
           const snap = getNetworkSnapshot();
-          const degraded =
-            !snap.online ||
-            (typeof snap.rttMs === 'number' && snap.rttMs >= 450) ||
-            (typeof snap.dlMbps === 'number' && snap.dlMbps > 0 && snap.dlMbps < 0.8) ||
-            snap.eff === '2g' ||
-            snap.eff === 'slow-2g';
-          const sig = `${snap.type || ''}:${snap.eff || ''}:${degraded ? 'deg' : 'ok'}`;
+          const degraded = isSnapDegraded(snap);
+          const sig = buildNetSig(snap, degraded);
           const now = this._nowPerfMs();
           const minIntervalMs = degraded ? 2500 : 5000;
           if (sig === this._lastNetSig || now - this._lastNetLogPerfMs < minIntervalMs) return;
@@ -411,6 +413,48 @@ class DebugLogger {
   log(level, event, summary, data = null) {
     const nowIso = new Date().toISOString();
     const relMs = Math.round(this._nowPerfMs() - this.bootPerfMs);
+    const cleanSummary = redactSecrets(String(summary || event));
+    const cleanData = data !== null && data !== undefined ? redactSecrets(data) : null;
+
+    // Prevent dead-zone retry storms (`ws_setup_timeout` / `auto_reconnect_scheduled`) from
+    // evicting pre-outage root-cause events: keep attempt #1 separate, coalesce attempt #2..N in place.
+    const isCoalesceableRetryEvent =
+      event === 'ws_setup_timeout' || event === 'auto_reconnect_scheduled';
+    if (isCoalesceableRetryEvent && this.entries.length >= 2) {
+      const scanStart = Math.max(0, this.entries.length - 8);
+      let recentMatches = 0;
+      let latestMatch = null;
+      for (let i = this.entries.length - 1; i >= scanStart; i--) {
+        const cand = this.entries[i];
+        // Stop scanning backward past a successful socket ready or new word start
+        if (
+          cand.event === 'ws_ready' ||
+          cand.event === 'reconnect_succeeded' ||
+          cand.event === 'word_session_start'
+        ) {
+          break;
+        }
+        if (cand.event === event && cand.word === (this.context.wordLabel || null)) {
+          recentMatches += 1;
+          if (!latestMatch) latestMatch = cand;
+        }
+      }
+      if (latestMatch && (recentMatches >= 2 || (latestMatch.data && latestMatch.data.repeatCount >= 2))) {
+        const prevRepeats = (latestMatch.data && latestMatch.data.repeatCount) || 1;
+        const nextRepeats = prevRepeats + 1;
+        const firstTs = (latestMatch.data && latestMatch.data.firstTs) || latestMatch.ts;
+        latestMatch.ts = nowIso;
+        latestMatch.relMs = relMs;
+        latestMatch.summary = `${cleanSummary} [x${nextRepeats} consecutive]`;
+        latestMatch.data = Object.assign({}, latestMatch.data || {}, cleanData || {}, {
+          repeatCount: nextRepeats,
+          firstTs
+        });
+        this._scheduleSave(true);
+        this._notify();
+        return latestMatch;
+      }
+    }
 
     const entry = {
       seq: ++this.seq,
@@ -421,11 +465,11 @@ class DebugLogger {
       word: this.context.wordLabel || null,
       model: this.context.model || null,
       phase: this.context.phase || null,
-      summary: redactSecrets(String(summary || event))
+      summary: cleanSummary
     };
 
-    if (data !== null && data !== undefined) {
-      entry.data = redactSecrets(data);
+    if (cleanData !== null) {
+      entry.data = cleanData;
     }
 
     const isIssue = level === 'error' || event === 'ws_close_unexpected';
@@ -460,12 +504,16 @@ class DebugLogger {
       e.event === 'word_graded_fallback' ||
       e.event === 'word_graded_heuristic_fallback' ||
       e.event === 'utterance_audio_replayed' ||
+      e.event === 'in_place_ws_replay' ||
       e.event === 'rest_asr_fallback_succeeded' ||
       e.event === 'rest_asr_fallback_no_speech' ||
       e.event === 'rest_asr_fallback_failed' ||
       e.event === 'mic_signal_low_reacquire' ||
       e.event === 'transport_connect_abort_fallback' ||
       e.event === 'reconnect_woke_on_network' ||
+      e.event === 'reconnect_succeeded' ||
+      e.event === 'dead_zone_standby' ||
+      e.event === 'uplink_drain_extended' ||
       e.event === 'repeat_last_prompt' ||
       e.event === 'no_reply_timer_fired' ||
       e.event === 'mic_acquired' ||
@@ -503,7 +551,30 @@ class DebugLogger {
       unexpectedCloses.length > 0 ? unexpectedCloses[unexpectedCloses.length - 1] : null;
     const errors = this.entries.filter((e) => e.level === 'error');
     const lastError = errors.length > 0 ? errors[errors.length - 1] : null;
-    const countEvent = (ev) => this.entries.filter((e) => e.event === ev).length;
+    const countEvent = (ev) =>
+      this.entries.reduce(
+        (acc, e) => acc + (e.event === ev ? Number(e.data?.repeatCount) || 1 : 0),
+        0
+      );
+
+    let audioUnderrunCount = 0;
+    let maxRttMs = null;
+    for (const e of this.entries) {
+      if (e.event === 'tutor_turn_complete' && typeof e.data?.underruns === 'number') {
+        audioUnderrunCount += e.data.underruns;
+      }
+      const rttCandidate =
+        typeof e.data?.rttMs === 'number'
+          ? e.data.rttMs
+          : typeof e.data?.net?.rttMs === 'number'
+          ? e.data.net.rttMs
+          : typeof e.data?.netNow?.rttMs === 'number'
+          ? e.data.netNow.rttMs
+          : null;
+      if (rttCandidate !== null && (maxRttMs === null || rttCandidate > maxRttMs)) {
+        maxRttMs = rttCandidate;
+      }
+    }
 
     let fallbackModel = null;
     let fallbackWord = null;
@@ -533,13 +604,18 @@ class DebugLogger {
       version: APP_VERSION,
       totalEntries: this.entries.length,
       wordCompletedCount: countEvent('word_completed'),
-      utteranceReplayCount: countEvent('utterance_audio_replayed'),
+      utteranceReplayCount:
+        countEvent('utterance_audio_replayed') + countEvent('in_place_ws_replay'),
       restAsrRecoveredCount: countEvent('rest_asr_fallback_succeeded'),
       restAsrNoSpeechCount: countEvent('rest_asr_fallback_no_speech'),
       micReacquireCount: countEvent('mic_signal_low_reacquire'),
       stalledContinueCount: countEvent('stalled_turn_socket_continue'),
       wedgedAsrCount: countEvent('wedged_asr_socket_refresh'),
       setupTimeoutCount: countEvent('ws_setup_timeout'),
+      reconnectOkCount: countEvent('reconnect_succeeded'),
+      netDegradedCount: countEvent('network_degraded'),
+      audioUnderrunCount,
+      maxRttMs,
       offlineDropCount: countEvent('network_offline'),
       unexpectedCloseCount: unexpectedCloses.length,
       lastUnexpectedClose: lastUnexpected,
@@ -562,6 +638,7 @@ class DebugLogger {
     const stats = this.getSummaryStats();
     const ua = typeof navigator !== 'undefined' ? navigator.userAgent : 'unknown';
     const studyModeLabel = stats.studyMode === 'new_only' ? 'New Words Only' : 'Mixed (Due + New)';
+    const peakRttPart = stats.maxRttMs !== null ? ` | Peak-RTT=${stats.maxRttMs}ms` : '';
 
     const lines = [
       '## Mandarin Driving Tutor — Gemini Diagnostic Log',
@@ -574,7 +651,7 @@ class DebugLogger {
       `- **Active / Last Model:** ${stats.activeModel}`,
       `- **Current / Last Word:** ${stats.activeWord}${this.context.wordPrompt ? ` ("${this.context.wordPrompt}")` : ''}`,
       `- **Connection State:** ${stats.connectionState} (Phase: ${this.context.phase || 'n/a'})`,
-      `- **Session Health (${stats.totalEntries} events):** Words=${stats.wordCompletedCount} | Rest-ASR=${stats.restAsrRecoveredCount} | Rest-NoSpeech=${stats.restAsrNoSpeechCount} | Mic-Reacq=${stats.micReacquireCount} | Auto-Replays=${stats.utteranceReplayCount} | Stalled-Continues=${stats.stalledContinueCount} | Wedged-ASR=${stats.wedgedAsrCount} | Setup-Timeouts=${stats.setupTimeoutCount} | Offline=${stats.offlineDropCount} | WS-Closes=${stats.unexpectedCloseCount} | Errors=${stats.errorCount}`
+      `- **Session Health (${stats.totalEntries} events):** Words=${stats.wordCompletedCount} | Rest-ASR=${stats.restAsrRecoveredCount} | Rest-NoSpeech=${stats.restAsrNoSpeechCount} | Mic-Reacq=${stats.micReacquireCount} | Auto-Replays=${stats.utteranceReplayCount} | Stalled-Continues=${stats.stalledContinueCount} | Wedged-ASR=${stats.wedgedAsrCount} | Setup-Timeouts=${stats.setupTimeoutCount} | Reconn-OK=${stats.reconnectOkCount} | Net-Deg=${stats.netDegradedCount} | Underruns=${stats.audioUnderrunCount}${peakRttPart} | Offline=${stats.offlineDropCount} | WS-Closes=${stats.unexpectedCloseCount} | Errors=${stats.errorCount}`
     ];
 
     if (stats.lastUnexpectedClose) {
@@ -587,7 +664,26 @@ class DebugLogger {
       lines.push(`- **Last Error:** ${stats.lastError.summary} (${stats.lastError.ts})`);
     }
 
-    const highlights = this.entries.filter((e) => this._isHighlightEntry(e));
+    const rawHighlights = this.entries.filter((e) => this._isHighlightEntry(e));
+    // Cap repetitive reconnect/timeout entries in Highlights to at most 4 most-recent entries
+    // so word scores, ASR recoveries, and pre-outage root causes are never crowded out!
+    let retryHighlightKept = 0;
+    const highlightsReversed = [];
+    for (let i = rawHighlights.length - 1; i >= 0; i--) {
+      const h = rawHighlights[i];
+      const isRetryNoise =
+        h.event === 'ws_setup_timeout' ||
+        h.event === 'auto_reconnect_scheduled' ||
+        h.event === 'transport_connect_abort_fallback' ||
+        h.event === 'auto_reconnect_failed';
+      if (isRetryNoise) {
+        if (retryHighlightKept >= 4) continue;
+        retryHighlightKept += 1;
+      }
+      highlightsReversed.push(h);
+    }
+    const highlights = highlightsReversed.reverse();
+
     // Reserve at most 26% of budget for top-level Highlights so the Chronological Timeline gets ~74%
     const maxHighlightBudget = Math.floor(maxTotalChars * 0.26);
     const approxTimelineStartIdx = Math.max(0, this.entries.length - 80);

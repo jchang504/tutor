@@ -20,8 +20,8 @@
  *    Back (repeat last prompt) & Forward (skip word) controls and screen-off background operation.
  */
 
-import { debugLogger, getNetworkSnapshot } from './debug-logger.js?v=45';
-import { describePinyinTonesZh, numberedPinyinToToneMarks } from './pinyin-utils.js?v=45';
+import { debugLogger, getNetworkSnapshot } from './debug-logger.js?v=46';
+import { describePinyinTonesZh, numberedPinyinToToneMarks } from './pinyin-utils.js?v=46';
 
 const LIVE_WS_ENDPOINT =
   'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent';
@@ -848,9 +848,10 @@ export class GeminiLiveVoicePipeline {
     this.noReplyRecoveryTimer = null;
     this.uplinkMonitorTimer = null;
     this.reconnectTimer = null;
+    this.wsSetupTimeout = null;
     this.postPlaybackCooldownUntil = 0;
 
-    // Diagnostics, PCM audibility & silent-turn auto-recovery per turn
+    // Diagnostics, PCM audibility, playback jitter & silent-turn auto-recovery per turn
     this.turnCommitPerfMs = 0;
     this.turnInterimCount = 0;
     this.turnFirstAudioTtfaMs = null;
@@ -860,17 +861,32 @@ export class GeminiLiveVoicePipeline {
     this.turnAudioSec = 0;
     this.turnAudibleChunks = 0;
     this.turnAudibleSec = 0;
+    this.turnPlaybackUnderruns = 0;
+    this.turnInitBufferMs = null;
+    this.turnMaxChunkGapMs = 0;
+    this.lastAudioChunkPerfMs = 0;
     this.hasSentRealtimeAudioOnSocket = false;
     this.isPhase1InitialTurn = false;
     this.silentTurnRetries = 0;
     this.lastTutorPromptRequestText = '';
+    this.lastCommitNetSnapshot = null;
+    this.uplinkDrainExtensions = 0;
+    this.inPlaceSocketReplayAttempted = false;
 
-    // Mid-word auto-reconnect state so transient network/1007/1011 drops self-heal seamlessly
+    // Mid-word auto-reconnect & cellular dead-zone standby state (never permanently dies mid-drive)
     this.currentWord = null;
     this.lastLiveConfig = null;
     this.wordTurns = [];
     this.reconnectAttempts = 0;
-    this.maxReconnectAttempts = 6;
+    this.maxFastReconnectAttempts = 5;
+    this.maxReconnectAttempts = 60;
+    this.reconnectOutageStartPerfMs = null;
+    this.consecutivePostOpenFailures = 0;
+    this.standbyChimePlayed = false;
+    this._manualReconnectPromise = null;
+    this._lastManualReconnectPerfMs = 0;
+    this._lastSeenNetSnap = getNetworkSnapshot();
+    this._lastNetWakePerfMs = -10000;
     this.isReconnecting = false;
     this.wsSetupCompleted = false;
     this.pendingReconnectArgs = null;
@@ -879,53 +895,112 @@ export class GeminiLiveVoicePipeline {
     this._bindNetworkRecoveryListeners();
   }
 
+  isWaitingOnReconnectTimer() {
+    return Boolean(this.reconnectTimer && this.pendingReconnectArgs);
+  }
+
+  wakeReconnectIfWaiting(reason = 'network_recovered') {
+    if (
+      !this.isActive ||
+      this.intentionalClose ||
+      this.wordTerminalActionLocked ||
+      this.pendingActionAfterPlayback
+    ) {
+      return false;
+    }
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return false;
+    }
+    if (this.reconnectTimer && this.pendingReconnectArgs) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+      const { closeCode, closeReason, modelRotationOffset } = this.pendingReconnectArgs;
+      this.pendingReconnectArgs = null;
+      // Reset back to fast-retry cadence once radio signal recovers
+      if (this.reconnectAttempts > this.maxFastReconnectAttempts) {
+        this.reconnectAttempts = 1;
+      }
+      debugLogger.log(
+        'info',
+        'reconnect_woke_on_network',
+        `Network signal recovered (${reason}); reconnecting immediately`,
+        { reason, net: getNetworkSnapshot() }
+      );
+      this._executeScheduledReconnect(closeCode, closeReason, modelRotationOffset);
+      return true;
+    }
+    if (
+      this.connectionState === 'disconnected' &&
+      !this.isReconnecting &&
+      this.currentWord &&
+      this.lastLiveConfig
+    ) {
+      this.reconnectAttempts = 0;
+      this.standbyChimePlayed = false;
+      this._attemptAutoReconnect(1006, reason);
+      return true;
+    }
+    return false;
+  }
+
   _bindNetworkRecoveryListeners() {
-    const wakeIfWaiting = () => {
-      if (
-        !this.isActive ||
-        this.intentionalClose ||
-        this.wordTerminalActionLocked ||
-        this.pendingActionAfterPlayback
-      ) {
-        return;
-      }
-      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-        return;
-      }
-      // If we are sleeping on a reconnect backoff timer OR exhausted attempts while offline,
-      // wake up immediately as soon as cellular/Wi-Fi signal returns!
-      if (this.reconnectTimer && this.pendingReconnectArgs) {
-        clearTimeout(this.reconnectTimer);
-        this.reconnectTimer = null;
-        const { closeCode, closeReason, modelRotationOffset } = this.pendingReconnectArgs;
-        this.pendingReconnectArgs = null;
-        debugLogger.log(
-          'info',
-          'reconnect_woke_on_network',
-          'Network recovered during backoff; reconnecting immediately',
-          { net: getNetworkSnapshot() }
-        );
-        this._executeScheduledReconnect(closeCode, closeReason, modelRotationOffset);
-      } else if (
-        this.connectionState === 'disconnected' &&
-        !this.isReconnecting &&
-        this.currentWord &&
-        this.lastLiveConfig
-      ) {
-        this.reconnectAttempts = 0;
-        this._attemptAutoReconnect(1006, 'network_recovered');
-      }
+    const effRank = (eff) => {
+      if (eff === '4g') return 3;
+      if (eff === '3g') return 2;
+      if (eff === '2g') return 1;
+      if (eff === 'slow-2g') return 0;
+      return -1;
     };
 
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-      window.addEventListener('online', wakeIfWaiting);
+      window.addEventListener('online', () => {
+        this._lastSeenNetSnap = getNetworkSnapshot();
+        this.wakeReconnectIfWaiting('network_online');
+      });
     }
     if (
       typeof navigator !== 'undefined' &&
       navigator.connection &&
       typeof navigator.connection.addEventListener === 'function'
     ) {
-      navigator.connection.addEventListener('change', wakeIfWaiting);
+      navigator.connection.addEventListener('change', () => {
+        const prev = this._lastSeenNetSnap;
+        const curr = getNetworkSnapshot();
+        this._lastSeenNetSnap = curr;
+        if (!curr.online) return;
+
+        const effUpgraded =
+          effRank(curr.eff) > effRank(prev?.eff) && effRank(prev?.eff) >= 0;
+        const rttRecovered =
+          typeof prev?.rttMs === 'number' &&
+          typeof curr.rttMs === 'number' &&
+          curr.rttMs > 0 &&
+          ((prev.rttMs >= 450 && curr.rttMs < 350) ||
+            (prev.rttMs >= 350 && prev.rttMs - curr.rttMs >= 150));
+        const dlRecovered =
+          typeof prev?.dlMbps === 'number' &&
+          typeof curr.dlMbps === 'number' &&
+          prev.dlMbps < 0.6 &&
+          curr.dlMbps >= 1.2;
+        const standbyUsable =
+          this.reconnectAttempts > this.maxFastReconnectAttempts &&
+          (curr.eff === '4g' || (typeof curr.rttMs === 'number' && curr.rttMs > 0 && curr.rttMs < 450));
+
+        if (!effUpgraded && !rttRecovered && !dlRecovered && !standbyUsable) {
+          return;
+        }
+        const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        if (now - this._lastNetWakePerfMs < 2200) return;
+        this._lastNetWakePerfMs = now;
+        const wakeReason = effUpgraded
+          ? `eff_${prev?.eff || '?'}_to_${curr.eff}`
+          : rttRecovered
+          ? `rtt_${prev.rttMs}_to_${curr.rttMs}`
+          : dlRecovered
+          ? 'downlink_recovered'
+          : 'standby_signal_usable';
+        this.wakeReconnectIfWaiting(wakeReason);
+      });
     }
   }
 
@@ -2218,6 +2293,51 @@ export class GeminiLiveVoicePipeline {
       ) {
         return;
       }
+
+      const wsOpen = Boolean(this.ws && this.ws.readyState === WebSocket.OPEN && this.wsSetupCompleted);
+      const wsBufferedBytes = wsOpen ? this.ws.bufferedAmount || 0 : 0;
+      const hasLiveUserText = Boolean(this._getCombinedLiveUserTranscript());
+
+      // If audio frames are still actively draining in Chrome's TCP send buffer over 3G/weak 4G,
+      // or the server has streamed interim ASR tokens on this turn, grant one extra window before declaring wedged!
+      if (
+        wsOpen &&
+        this.uplinkDrainExtensions < 1 &&
+        (wsBufferedBytes > 0 || (this.turnInterimCount > 0 && !hasLiveUserText))
+      ) {
+        this.uplinkDrainExtensions += 1;
+        const extraMs = wsBufferedBytes > 0 ? 2500 : 1800;
+        debugLogger.log(
+          'info',
+          'uplink_drain_extended',
+          wsBufferedBytes > 0
+            ? `Extending turn wait by ${extraMs}ms while ${wsBufferedBytes} uplink bytes finish draining`
+            : `Extending turn wait by ${extraMs}ms while server finalizes interim ASR (${this.turnInterimCount} chunks)`,
+          {
+            reasonTag,
+            wsBufferedBytes,
+            interimCount: this.turnInterimCount,
+            net: getNetworkSnapshot()
+          }
+        );
+        this._armNoReplyTimer(extraMs, reasonTag, micStats);
+        return;
+      }
+
+      debugLogger.log(
+        'warn',
+        'no_reply_timer_fired',
+        `No server reply within ${waitMs}ms (${reasonTag}); initiating turn recovery`,
+        {
+          reasonTag,
+          waitMs,
+          wsOpen,
+          ...(wsBufferedBytes > 0 ? { wsBufferedBytes } : {}),
+          interimCount: this.turnInterimCount,
+          hasUserText: hasLiveUserText,
+          net: getNetworkSnapshot()
+        }
+      );
       this._recoverStalledTurnOnFreshSocket(reasonTag, micStats);
     }, waitMs);
   }
@@ -2329,6 +2449,8 @@ export class GeminiLiveVoicePipeline {
 
     this.isPhase1InitialTurn = false;
     this.silentTurnRetries = 0;
+    this.uplinkDrainExtensions = 0;
+    this.inPlaceSocketReplayAttempted = false;
     this.listeningForUser = false;
     this.userSpokeInTurn = false;
     this.serverAckedCurrentUserTurn = false;
@@ -2374,12 +2496,13 @@ export class GeminiLiveVoicePipeline {
     this._flushAudioStreamEnd(this.ws);
 
     const netNow = getNetworkSnapshot();
+    this.lastCommitNetSnapshot = netNow;
     const rttMs = typeof netNow?.rttMs === 'number' ? netNow.rttMs : 0;
     const isSlowCellular =
       rttMs >= 250 || netNow?.eff === '3g' || netNow?.eff === '2g' || netNow?.eff === 'slow-2g';
     // Smooth RTT padding starting at rtt>=100ms prevents false timeouts on 4G jitter (rtt=150-250ms)
     const rttExtraMs =
-      rttMs >= 100 ? Math.min(2000, Math.round(rttMs * 4)) : isSlowCellular ? 800 : 0;
+      rttMs >= 100 ? Math.min(2400, Math.round(rttMs * 4)) : isSlowCellular ? 900 : 0;
     const modelStr = String(this.activeModelId || '').toLowerCase();
     const isFastLiveModel =
       modelStr.includes('3.1') || modelStr.includes('3.8') || modelStr.includes('gemini-4');
@@ -2391,6 +2514,9 @@ export class GeminiLiveVoicePipeline {
       ? (isFastLiveModel ? 2100 : 2500) + rttExtraMs
       : 1800 + Math.round(rttExtraMs * 0.5);
 
+    const shouldIncludeNet =
+      isSlowCellular || netNow?.type === 'cellular' || rttMs >= 100 || wsBufferedBytes > 0;
+
     debugLogger.log('info', 'user_turn_committed', `Committed user turn (${reason})`, {
       expect: this.turnExpectation,
       segs: this.speechSegmentsInTurn,
@@ -2400,7 +2526,7 @@ export class GeminiLiveVoicePipeline {
       interimCount,
       recoveryWaitMs,
       ...(wsBufferedBytes > 0 ? { wsBufferedBytes } : {}),
-      ...(isSlowCellular || wsBufferedBytes > 0 ? { net: netNow } : {}),
+      ...(shouldIncludeNet ? { net: netNow } : {}),
       micStats
     });
 
@@ -2412,10 +2538,9 @@ export class GeminiLiveVoicePipeline {
 
     this._armNoReplyTimer(recoveryWaitMs, recoveryReasonTag, micStats);
 
-    // Half-open cellular TCP detector: if Chrome's WebSocket send buffer still holds >24KB of
-    // un-ACKed audio frames, check after 1450ms whether packets are draining (weak LTE -> extend timer)
-    // or completely stuck (blackholed cell handoff -> abort zombie socket & replay immediately!).
-    if (wsBufferedBytes > 24000) {
+    // Half-open / slow cellular TCP detector: monitor whenever >4KB of audio remains in Chrome's
+    // WebSocket send buffer (previously >24KB missed 1.5–4s utterances draining slowly on 3G!).
+    if (wsBufferedBytes > 4000) {
       const monitoredWs = this.ws;
       this.uplinkMonitorTimer = setTimeout(() => {
         this.uplinkMonitorTimer = null;
@@ -2429,7 +2554,7 @@ export class GeminiLiveVoicePipeline {
           return;
         }
         const curBuffered = monitoredWs.bufferedAmount || 0;
-        if (curBuffered >= wsBufferedBytes * 0.85) {
+        if (wsBufferedBytes > 12000 && curBuffered >= wsBufferedBytes * 0.85) {
           debugLogger.log(
             'warn',
             'zombie_uplink_stalled',
@@ -2439,9 +2564,16 @@ export class GeminiLiveVoicePipeline {
           this._recoverStalledTurnOnFreshSocket('zombie_uplink_stalled', micStats);
         } else if (curBuffered > 0) {
           // Weak cellular signal is actively draining bytes — allow extra time so upload completes!
-          this._armNoReplyTimer(2200, recoveryReasonTag, micStats);
+          this.uplinkDrainExtensions += 1;
+          debugLogger.log(
+            'info',
+            'uplink_drain_extended',
+            `Uplink draining slowly (${curBuffered}/${wsBufferedBytes} bytes left); extending wait`,
+            { initialBuffered: wsBufferedBytes, currentBuffered: curBuffered, net: getNetworkSnapshot() }
+          );
+          this._armNoReplyTimer(2600, recoveryReasonTag, micStats);
         }
-      }, 1450);
+      }, 1350);
     }
   }
 
@@ -2604,6 +2736,92 @@ export class GeminiLiveVoicePipeline {
     }
   }
 
+  _isDegradedCellularSnapshot(net = getNetworkSnapshot()) {
+    if (!net || net.online === false) return true;
+    if (net.eff === '3g' || net.eff === '2g' || net.eff === 'slow-2g') return true;
+    if (typeof net.rttMs === 'number' && net.rttMs >= 350) return true;
+    if (typeof net.dlMbps === 'number' && net.dlMbps > 0 && net.dlMbps < 0.9) return true;
+    return false;
+  }
+
+  _startPacedPcmReplayOnSocket(ws, replayChunks, { isInPlace = false, micStats = null } = {}) {
+    if (!ws || ws.readyState !== WebSocket.OPEN || !Array.isArray(replayChunks) || !replayChunks.length) {
+      return false;
+    }
+    if (!isInPlace) {
+      this.utteranceReplayAttempts += 1;
+    }
+    this.isPhase1InitialTurn = false;
+    this.tutorTurnActive = false;
+    this.listeningForUser = false;
+    this.serverAckedCurrentUserTurn = false;
+    this.replayInFlight = true;
+    this.replayStartedPerfMs = performance.now();
+    this.sentAudioChunksInTurn = 0;
+    this.turnCommitPerfMs = performance.now();
+
+    debugLogger.log(
+      'warn',
+      isInPlace ? 'in_place_ws_replay' : 'utterance_audio_replayed',
+      `Replaying ${replayChunks.length} buffered 16kHz PCM chunks (${(
+        replayChunks.length *
+        (PCM_CHUNK_MS / 1000)
+      ).toFixed(1)}s) on ${isInPlace ? 'still-open' : 'fresh'} socket`,
+      {
+        chunks: replayChunks.length,
+        isInPlace,
+        replayAttempt: this.utteranceReplayAttempts,
+        net: getNetworkSnapshot()
+      }
+    );
+
+    this._emitState('connecting', 'Processing your Mandarin...');
+
+    const alreadyHasQuietHeader =
+      replayChunks.length >= 6 &&
+      replayChunks.slice(0, 6).every((c) => c === ZERO_PCM16_FRAME_BASE64);
+    if (!alreadyHasQuietHeader) {
+      for (let z = 0; z < 8; z++) {
+        this._sendRawAudioChunkOnSocket(ws, ZERO_PCM16_FRAME_BASE64);
+      }
+    }
+
+    const finishReplayStream = () => {
+      if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
+      for (let z = 0; z < 12; z++) {
+        this._sendRawAudioChunkOnSocket(ws, ZERO_PCM16_FRAME_BASE64);
+      }
+      this._flushAudioStreamEnd(ws);
+      const replayNet = getNetworkSnapshot();
+      const replayRtt = typeof replayNet?.rttMs === 'number' ? replayNet.rttMs : 0;
+      const baseWaitMs = isInPlace ? 3800 : 4200;
+      const replayWaitMs =
+        replayRtt >= 250 ? Math.min(5800, baseWaitMs + Math.round(replayRtt * 3)) : baseWaitMs;
+      this._armNoReplyTimer(
+        replayWaitMs,
+        isInPlace ? 'in_place_replay_no_reply' : 'replay_no_reply',
+        micStats || this.lastCommittedMicStats
+      );
+    };
+
+    let idx = 0;
+    const sendNextBatch = () => {
+      this.replayPacerTimer = null;
+      if (!this.isActive || this.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
+      const end = Math.min(replayChunks.length, idx + 8);
+      for (; idx < end; idx++) {
+        this._sendRawAudioChunkOnSocket(ws, replayChunks[idx]);
+      }
+      if (idx < replayChunks.length) {
+        this.replayPacerTimer = setTimeout(sendNextBatch, 35);
+      } else {
+        finishReplayStream();
+      }
+    };
+    sendNextBatch();
+    return true;
+  }
+
   _recoverStalledTurnOnFreshSocket(triggerReason = 'no_reply_auto_continue', micStats = null) {
     if (
       !this.isActive ||
@@ -2620,6 +2838,14 @@ export class GeminiLiveVoicePipeline {
     this._pruneBlankTurns();
 
     const stats = micStats || this.lastCommittedMicStats || this._buildTurnMicTelemetry();
+    const netNow = getNetworkSnapshot();
+    const isDegradedNet = this._isDegradedCellularSnapshot(netNow);
+    const openWsUsable =
+      triggerReason !== 'zombie_uplink_stalled' &&
+      Boolean(this.ws && this.ws.readyState === WebSocket.OPEN && this.wsSetupCompleted) &&
+      (this.ws.bufferedAmount || 0) === 0;
+    const modelSupportsLiveTextAfterAudio = !String(this.activeModelId || '').includes('2.5');
+
     const lastIdx = this.wordTurns.length - 1;
     const committedTurn =
       this.activeUserTurnIndex >= 0 &&
@@ -2638,6 +2864,39 @@ export class GeminiLiveVoicePipeline {
       this.pendingCommittedReplayChunks = null;
       this.consecutiveWedgedRefreshes = 0;
 
+      // On degraded 3G/cellular where opening a brand-new TCP/TLS handshake risks timing out,
+      // nudge the already-open Live socket once before tearing it down!
+      if (
+        isDegradedNet &&
+        openWsUsable &&
+        modelSupportsLiveTextAfterAudio &&
+        !this.inPlaceSocketReplayAttempted
+      ) {
+        this.inPlaceSocketReplayAttempted = true;
+        this.listeningForUser = false;
+        this.tutorTurnActive = false;
+        this.serverAckedCurrentUserTurn = false;
+        this.turnCommitPerfMs = performance.now();
+        debugLogger.log(
+          'warn',
+          'stalled_turn_socket_continue',
+          `Nudging already-open socket on degraded cellular before reconnecting (${triggerReason})`,
+          {
+            triggerReason,
+            inPlaceOpenWs: true,
+            userText: committedTurn.text,
+            net: netNow
+          }
+        );
+        this._emitState('connecting', 'Tutor responding...');
+        const nudgePrompt = `我剛才說的是：「${committedTurn.text}」。請不要重新唸英文題目，直接根據目前的練習進度簡短回應我！`;
+        this._sendPromptTurn(this.ws, this.activeModelId, nudgePrompt, 'inplace_degraded_continue', {
+          lastUserText: committedTurn.text
+        });
+        this._armNoReplyTimer(4200, 'inplace_continue_timeout', stats);
+        return true;
+      }
+
       debugLogger.log(
         'warn',
         'stalled_turn_socket_continue',
@@ -2646,7 +2905,7 @@ export class GeminiLiveVoicePipeline {
           triggerReason,
           userText: committedTurn.text,
           micStats: stats,
-          net: getNetworkSnapshot()
+          net: netNow
         }
       );
 
@@ -2674,6 +2933,7 @@ export class GeminiLiveVoicePipeline {
     const isBriefLowEnergyTransient =
       !isManualDoneTrigger &&
       triggerReason !== 'zombie_uplink_stalled' &&
+      triggerReason !== 'in_place_replay_no_reply' &&
       this.audioRoutingMode !== 'car_a2dp' &&
       this.lastCommittedVoicedMs <= 450 &&
       stats &&
@@ -2691,6 +2951,40 @@ export class GeminiLiveVoicePipeline {
       );
       this.playChime('relisten');
       this._beginListeningTurn(null, true);
+      return true;
+    }
+
+    // If an in-place open-socket replay already timed out (`in_place_replay_no_reply`),
+    // skip re-running REST ASR and immediately replay `lastCommittedPcmChunks` on a fresh socket!
+    if (
+      triggerReason === 'in_place_replay_no_reply' &&
+      Array.isArray(this.lastCommittedPcmChunks) &&
+      this.lastCommittedPcmChunks.length >= 8 &&
+      this.utteranceReplayAttempts < 1 &&
+      this.currentWord &&
+      this.lastLiveConfig
+    ) {
+      const savedChunks = this.lastCommittedPcmChunks;
+      this.lastCommittedPcmChunks = null;
+      const rotationOffset =
+        this.consecutiveWedgedRefreshes >= 2 ? (this.consecutiveWedgedRefreshes - 1) % 2 : 0;
+      this.isReconnecting = true;
+      this._closeRawSocketOnly();
+      this.pendingCommittedReplayChunks = savedChunks;
+      this._emitState('connecting', 'Reconnecting & resending speech...');
+      this._openSocketWithFallbacks(
+        this.currentWord,
+        this.lastLiveConfig,
+        this.wordTurns.length > 0,
+        rotationOffset
+      )
+        .then(() => {
+          this.isReconnecting = false;
+        })
+        .catch((err) => {
+          this.isReconnecting = false;
+          this._attemptAutoReconnect(1006, triggerReason);
+        });
       return true;
     }
 
@@ -2723,7 +3017,7 @@ export class GeminiLiveVoicePipeline {
           voicedMs: this.lastCommittedVoicedMs,
           micStats: stats,
           ...(micTrack ? { micTrack } : {}),
-          net: getNetworkSnapshot()
+          net: netNow
         }
       );
 
@@ -2792,6 +3086,28 @@ export class GeminiLiveVoicePipeline {
                 model: restRes.model
               }
             );
+            const postRestNet = getNetworkSnapshot();
+            if (
+              this._isDegradedCellularSnapshot(postRestNet) &&
+              this.ws &&
+              this.ws.readyState === WebSocket.OPEN &&
+              this.wsSetupCompleted &&
+              (this.ws.bufferedAmount || 0) === 0 &&
+              modelSupportsLiveTextAfterAudio &&
+              !this.inPlaceSocketReplayAttempted
+            ) {
+              this.inPlaceSocketReplayAttempted = true;
+              this.tutorTurnActive = false;
+              this.serverAckedCurrentUserTurn = false;
+              this.turnCommitPerfMs = performance.now();
+              this._emitState('connecting', 'Tutor responding...');
+              const nudgePrompt = `我剛才說的是：「${restRes.transcript}」。請不要重新唸英文題目，直接根據目前的練習進度簡短回應我！`;
+              this._sendPromptTurn(this.ws, this.activeModelId, nudgePrompt, 'inplace_rest_continue', {
+                lastUserText: restRes.transcript
+              });
+              this._armNoReplyTimer(4200, 'inplace_continue_timeout', stats);
+              return null;
+            }
             this.isReconnecting = true;
             this._closeRawSocketOnly();
             this.tutorTurnActive = true;
@@ -2843,6 +3159,42 @@ export class GeminiLiveVoicePipeline {
             );
           }
 
+          const postFailNet = getNetworkSnapshot();
+          const wsStillHealthyOpen =
+            triggerReason !== 'zombie_uplink_stalled' &&
+            Boolean(this.ws && this.ws.readyState === WebSocket.OPEN && this.wsSetupCompleted) &&
+            (this.ws.bufferedAmount || 0) === 0;
+
+          // CRITICAL DRIVING FIX: When REST WAV upload fails/times out on degraded 3G/cellular AND
+          // our existing Live TCP/TLS WebSocket is STILL OPEN, do NOT destroy the working TCP tunnel!
+          // Stream the paced PCM replay on the open socket first; if it doesn't reply in ~4s,
+          // `in_place_replay_no_reply` cleanly falls back to opening a fresh socket.
+          if (
+            wsStillHealthyOpen &&
+            !this.inPlaceSocketReplayAttempted &&
+            this._isDegradedCellularSnapshot(postFailNet)
+          ) {
+            this.inPlaceSocketReplayAttempted = true;
+            this.lastCommittedPcmChunks = savedChunks;
+            debugLogger.log(
+              'warn',
+              'rest_asr_fallback_failed',
+              `REST WAV ASR unavailable (${restRes?.error || 'unknown'}) on degraded cellular; replaying on still-open WebSocket first`,
+              {
+                chunks: savedChunks.length,
+                inPlaceOpenWs: true,
+                ...(restRes?.wavKB ? { wavKB: restRes.wavKB } : {}),
+                ...(restRes?.elapsedMs ? { elapsedMs: restRes.elapsedMs } : {}),
+                net: postFailNet
+              }
+            );
+            this._startPacedPcmReplayOnSocket(this.ws, savedChunks, {
+              isInPlace: true,
+              micStats: stats
+            });
+            return null;
+          }
+
           // REST unavailable / timed out -> close stalled socket and fall back to paced Case 2B WebSocket PCM replay
           debugLogger.log(
             'warn',
@@ -2852,7 +3204,7 @@ export class GeminiLiveVoicePipeline {
               chunks: savedChunks.length,
               ...(restRes?.wavKB ? { wavKB: restRes.wavKB } : {}),
               ...(restRes?.elapsedMs ? { elapsedMs: restRes.elapsedMs } : {}),
-              net: getNetworkSnapshot()
+              net: postFailNet
             }
           );
           this.isReconnecting = true;
@@ -3051,6 +3403,13 @@ export class GeminiLiveVoicePipeline {
         gain.gain.exponentialRampToValueAtTime(0.001, now + 0.25);
         osc.start(now);
         osc.stop(now + 0.26);
+      } else if (type === 'offline') {
+        osc.frequency.setValueAtTime(440.0, now); // A4 -> E4 gentle eyes-free weak-signal notice
+        osc.frequency.setValueAtTime(329.63, now + 0.13);
+        gain.gain.setValueAtTime(0.09, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.32);
+        osc.start(now);
+        osc.stop(now + 0.33);
       }
     } catch (_) {}
   }
@@ -3100,11 +3459,20 @@ export class GeminiLiveVoicePipeline {
     this.turnAudioSec = 0;
     this.turnAudibleChunks = 0;
     this.turnAudibleSec = 0;
+    this.turnPlaybackUnderruns = 0;
+    this.turnInitBufferMs = null;
+    this.turnMaxChunkGapMs = 0;
+    this.lastAudioChunkPerfMs = 0;
+    this.uplinkDrainExtensions = 0;
+    this.inPlaceSocketReplayAttempted = false;
     this.isPhase1InitialTurn = true;
     this.phase1KickoffRetries = 0;
     this.silentTurnRetries = 0;
     this.lastTutorPromptRequestText = '';
     this.reconnectAttempts = 0;
+    this.reconnectOutageStartPerfMs = null;
+    this.consecutivePostOpenFailures = 0;
+    this.standbyChimePlayed = false;
     this.isReconnecting = false;
 
     const label = wordNumberLabel
@@ -3134,21 +3502,57 @@ export class GeminiLiveVoicePipeline {
 
   /**
    * Manually reconnects the active word session without losing conversation progress.
+   * Deduplicates concurrent calls within 4s so `visibilitychange` + tap never abort an in-flight 3G TLS handshake.
    */
   async reconnectCurrentWord() {
     if (!this.currentWord || !this.lastLiveConfig) return;
+    const nowPerf = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    if (this._manualReconnectPromise && nowPerf - this._lastManualReconnectPerfMs < 4000) {
+      return this._manualReconnectPromise;
+    }
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+      this.pendingReconnectArgs = null;
+    }
     this._capturePreDisconnectState();
     this._closeRawSocketOnly();
     this.isActive = true;
     this.intentionalClose = false;
     this.wordTerminalActionLocked = false;
     this.reconnectAttempts = 0;
-    this.isReconnecting = false;
+    this.consecutivePostOpenFailures = 0;
+    this.standbyChimePlayed = false;
+    this.isReconnecting = true;
+    this._lastManualReconnectPerfMs = nowPerf;
     debugLogger.log('info', 'manual_reconnect', 'User triggered manual reconnect for current word', {
       wordTurnsCount: this.wordTurns.length,
-      interruptedTutorPartialText: this.interruptedTutorPartialText
+      interruptedTutorPartialText: this.interruptedTutorPartialText,
+      net: getNetworkSnapshot()
     });
-    await this._openSocketWithFallbacks(this.currentWord, this.lastLiveConfig, this.wordTurns.length > 0, 0);
+
+    const runPromise = this._openSocketWithFallbacks(
+      this.currentWord,
+      this.lastLiveConfig,
+      this.wordTurns.length > 0,
+      0
+    )
+      .then(() => {
+        this.isReconnecting = false;
+      })
+      .catch((err) => {
+        this.isReconnecting = false;
+        this._attemptAutoReconnect(1006, 'manual_reconnect_retry');
+        throw err;
+      })
+      .finally(() => {
+        if (this._manualReconnectPromise === runPromise) {
+          this._manualReconnectPromise = null;
+        }
+      });
+
+    this._manualReconnectPromise = runPromise;
+    return runPromise;
   }
 
   _pruneBlankTurns() {
@@ -3278,6 +3682,10 @@ export class GeminiLiveVoicePipeline {
       return;
     }
 
+    // Free any background pre-warmed socket so it doesn't compete with active recovery on weak cellular
+    if (this.prewarmed) {
+      this.discardPrewarmedSocket('active_reconnecting');
+    }
     this._capturePreDisconnectState();
 
     // Check if the partial tutor utterance right before disconnect ALREADY contained the terminal sign-off!
@@ -3301,22 +3709,52 @@ export class GeminiLiveVoicePipeline {
       return;
     }
 
+    if (this.reconnectOutageStartPerfMs === null) {
+      this.reconnectOutageStartPerfMs = performance.now();
+    }
+
     this.isReconnecting = true;
     this.reconnectAttempts += 1;
-    const backoffTable = [800, 1800, 3200, 5000, 7000, 9000];
-    const delayMs = backoffTable[Math.min(backoffTable.length - 1, this.reconnectAttempts - 1)];
+    const isStandbyPhase = this.reconnectAttempts > this.maxFastReconnectAttempts;
+    const fastBackoffTable = [800, 1800, 3200, 5000, 7500];
+    const delayMs = isStandbyPhase
+      ? 12000
+      : fastBackoffTable[Math.min(fastBackoffTable.length - 1, this.reconnectAttempts - 1)];
 
-    // Immediately rotate to the next Live model candidate if a model crashed mid-word with 1007/1008/1011!
-    const modelRotationOffset =
-      closeCode === 1007 || closeCode === 1008 || closeCode === 1011
-        ? this.reconnectAttempts
-        : 0;
+    if (isStandbyPhase && !this.standbyChimePlayed) {
+      this.standbyChimePlayed = true;
+      this.playChime('offline');
+      debugLogger.log(
+        'warn',
+        'dead_zone_standby',
+        'Weak cellular signal — entering Dead-Zone Standby (polling every 12s or waking on signal recovery)',
+        {
+          attempt: this.reconnectAttempts,
+          closeCode,
+          closeReason,
+          net: getNetworkSnapshot()
+        }
+      );
+    }
+
+    // Rotate to the next Live model candidate if a model crashed mid-word (`1007/1008/1011`)
+    // OR failed `bidi_setup` twice in a row AFTER TCP/TLS already opened!
+    const shouldRotateModel =
+      closeCode === 1007 ||
+      closeCode === 1008 ||
+      closeCode === 1011 ||
+      this.consecutivePostOpenFailures >= 2;
+    const modelRotationOffset = shouldRotateModel ? this.reconnectAttempts : 0;
 
     debugLogger.log(
       'warn',
       'auto_reconnect_scheduled',
-      `Scheduling reconnect ${this.reconnectAttempts}/${this.maxReconnectAttempts} in ${delayMs}ms`,
+      isStandbyPhase
+        ? `Dead-zone standby retry #${this.reconnectAttempts} in ${delayMs}ms`
+        : `Scheduling reconnect ${this.reconnectAttempts}/${this.maxFastReconnectAttempts} in ${delayMs}ms`,
       {
+        attempt: this.reconnectAttempts,
+        standby: isStandbyPhase,
         closeCode,
         closeReason,
         modelRotationOffset,
@@ -3327,7 +3765,9 @@ export class GeminiLiveVoicePipeline {
 
     this._emitState(
       'connecting',
-      `Reconnecting voice (${this.reconnectAttempts}/${this.maxReconnectAttempts})...`
+      isStandbyPhase
+        ? 'Weak signal — auto-retrying... (tap to pause)'
+        : `Reconnecting voice (${this.reconnectAttempts}/${this.maxFastReconnectAttempts})...`
     );
 
     if (this.reconnectTimer) {
@@ -3362,7 +3802,14 @@ export class GeminiLiveVoicePipeline {
       this.isReconnecting = false;
     } catch (err) {
       this.isReconnecting = false;
-      debugLogger.log('error', 'auto_reconnect_failed', err.message || String(err));
+      if (err && !err.isTransportConnectTimeout) {
+        this.consecutivePostOpenFailures += 1;
+      } else {
+        this.consecutivePostOpenFailures = 0;
+      }
+      if (!err?.loggedSetupTimeout && !err?.loggedSetupClose) {
+        debugLogger.log('warn', 'auto_reconnect_failed', err?.message || String(err));
+      }
       this._attemptAutoReconnect(closeCode, closeReason);
     }
   }
@@ -3489,6 +3936,8 @@ export class GeminiLiveVoicePipeline {
       !nextWord ||
       !nextWord.id ||
       this.feedbackMode ||
+      this.isReconnecting ||
+      this.reconnectTimer ||
       (this.currentWord && this.currentWord.id === nextWord.id)
     ) {
       return;
@@ -3496,7 +3945,7 @@ export class GeminiLiveVoicePipeline {
     const cfg = liveConfig && liveConfig.apiKey ? liveConfig : this.lastLiveConfig;
     const apiKey = cfg && cfg.apiKey ? String(cfg.apiKey).trim() : '';
     if (!apiKey || typeof WebSocket === 'undefined') return;
-    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    if (this._isDegradedCellularSnapshot(getNetworkSnapshot())) return;
 
     const voiceName = cfg.voiceName || 'Aoede';
     const candidates = this._getCandidateModels(cfg, 0);
@@ -3823,20 +4272,24 @@ export class GeminiLiveVoicePipeline {
           (errExt && errExt.isTransportConnectTimeout) ||
           (typeof navigator !== 'undefined' && navigator.onLine === false)
         ) {
-          debugLogger.log(
-            'warn',
-            'transport_connect_abort_fallback',
-            `TCP/TLS unreachable on ${modelId}; skipping other model candidates until network recovers`,
-            { error: lastErr ? lastErr.message || String(lastErr) : 'unknown', net: getNetworkSnapshot() }
-          );
+          if (!lastErr?.loggedSetupTimeout) {
+            debugLogger.log(
+              'warn',
+              'transport_connect_abort_fallback',
+              `TCP/TLS unreachable on ${modelId}; skipping other model candidates until network recovers`,
+              { error: lastErr ? lastErr.message || String(lastErr) : 'unknown', net: getNetworkSnapshot() }
+            );
+          }
           break;
         }
-        debugLogger.log(
-          'warn',
-          'model_setup_fallback',
-          `Model ${modelId} failed setup; trying next candidate`,
-          { error: lastErr ? lastErr.message || String(lastErr) : 'unknown' }
-        );
+        if (i + 1 < candidateModels.length) {
+          debugLogger.log(
+            'warn',
+            'model_setup_fallback',
+            `Model ${modelId} failed setup; trying next candidate`,
+            { error: lastErr ? lastErr.message || String(lastErr) : 'unknown' }
+          );
+        }
       }
     }
     throw lastErr || new Error('Unable to establish Gemini Live WebSocket connection.');
@@ -3890,6 +4343,7 @@ export class GeminiLiveVoicePipeline {
   _connectSingleModelSocket(word, apiKey, modelId, voiceName, useExtendedConfig = true, isReconnect = false) {
     return new Promise((resolve, reject) => {
       this._closeRawSocketOnly();
+      let settled = false;
       let setupCompleted = false;
       this.wsSetupCompleted = false;
       let wsOpenMs = null;
@@ -3901,6 +4355,10 @@ export class GeminiLiveVoicePipeline {
       this.turnAudioSec = 0;
       this.turnAudibleChunks = 0;
       this.turnAudibleSec = 0;
+      this.turnPlaybackUnderruns = 0;
+      this.turnInitBufferMs = null;
+      this.turnMaxChunkGapMs = 0;
+      this.lastAudioChunkPerfMs = 0;
 
       const wsUrl = `${LIVE_WS_ENDPOINT}?key=${encodeURIComponent(apiKey)}`;
       const ws = new WebSocket(wsUrl);
@@ -3912,31 +4370,96 @@ export class GeminiLiveVoicePipeline {
         this._emitState('connecting', `Connecting (${modelId.replace('models/', '')})...`);
       }
 
-      const netSnapInit = getNetworkSnapshot();
-      const slowCellSetup =
-        (typeof netSnapInit?.rttMs === 'number' && netSnapInit.rttMs >= 200) ||
-        netSnapInit?.eff === '3g' ||
-        netSnapInit?.eff === '2g';
-      const setupTimeoutMs = slowCellSetup ? 5500 : 4500;
-      const setupTimeout = setTimeout(() => {
-        if (!setupCompleted) {
-          debugLogger.log('warn', 'ws_setup_timeout', `Timeout waiting for setupComplete on ${modelId}`, {
-            elapsedMs: Math.round(performance.now() - connectStartMs),
-            openMs: wsOpenMs,
-            isReconnect,
-            net: getNetworkSnapshot()
-          });
+      let localTimer = null;
+      const clearSetupTimer = () => {
+        if (localTimer) {
+          clearTimeout(localTimer);
+          if (this.wsSetupTimeout === localTimer) {
+            this.wsSetupTimeout = null;
+          }
+          localTimer = null;
+        }
+      };
+
+      const settleResolve = () => {
+        if (settled) return;
+        settled = true;
+        clearSetupTimer();
+        resolve();
+      };
+
+      const settleReject = (err) => {
+        if (settled) return;
+        settled = true;
+        clearSetupTimer();
+        reject(err);
+      };
+
+      const armSetupTimer = (budgetMs) => {
+        clearSetupTimer();
+        localTimer = setTimeout(() => {
+          if (settled || setupCompleted) return;
+          const stage = wsOpenMs === null ? 'tcp_tls' : 'bidi_setup';
+          const elapsedMs = Math.round(performance.now() - connectStartMs);
+          // Detach listeners BEFORE closing so self-aborted sockets never emit bogus ws_error_event / ws_close_during_setup
           try {
+            ws.onopen = null;
+            ws.onmessage = null;
+            ws.onerror = null;
+            ws.onclose = null;
+            if (this.ws === ws) {
+              this.ws = null;
+            }
             ws.close();
           } catch (_) {}
-          const timeoutErr = new Error(`Timeout waiting for setupComplete on ${modelId}`);
+
+          debugLogger.log(
+            'warn',
+            'ws_setup_timeout',
+            `Timeout during ${stage} on ${modelId} (${elapsedMs}ms)`,
+            {
+              stage,
+              elapsedMs,
+              budgetMs,
+              openMs: wsOpenMs,
+              isReconnect,
+              ...(this.reconnectAttempts > 0 ? { attempt: this.reconnectAttempts } : {}),
+              net: getNetworkSnapshot()
+            }
+          );
+          const timeoutErr = new Error(`Timeout waiting for ${stage} on ${modelId}`);
           timeoutErr.isTransportConnectTimeout = wsOpenMs === null;
-          reject(timeoutErr);
-        }
-      }, setupTimeoutMs);
+          timeoutErr.loggedSetupTimeout = true;
+          settleReject(timeoutErr);
+        }, budgetMs);
+        this.wsSetupTimeout = localTimer;
+      };
+
+      // Two-Stage Adaptive Timeout:
+      // Stage A (`tcp_tls` before `ws.onopen`): snappy 3.8s on fast Wi-Fi, 5.5s on 4G, 9.0s on 3G / RTT>=450ms / retry>=2
+      // Stage B (`bidi_setup` after `ws.onopen`): re-armed for 4.2–8.0s once TCP/TLS is established!
+      const netSnapInit = getNetworkSnapshot();
+      const rttInit = typeof netSnapInit?.rttMs === 'number' ? netSnapInit.rttMs : 0;
+      const isSevereCell =
+        netSnapInit?.online === false ||
+        netSnapInit?.eff === '3g' ||
+        netSnapInit?.eff === '2g' ||
+        netSnapInit?.eff === 'slow-2g' ||
+        rttInit >= 450 ||
+        this.reconnectAttempts >= 2;
+      const isModerateCell =
+        rttInit >= 200 || netSnapInit?.type === 'cellular' || this.reconnectAttempts === 1;
+      const tcpOpenBudgetMs = isSevereCell ? 9000 : isModerateCell ? 5500 : 3800;
+      armSetupTimer(tcpOpenBudgetMs);
 
       ws.onopen = () => {
+        if (settled || this.ws !== ws) return;
         wsOpenMs = Math.round(performance.now() - connectStartMs);
+        const liveNet = getNetworkSnapshot();
+        const liveRtt = typeof liveNet?.rttMs === 'number' ? liveNet.rttMs : rttInit;
+        const bidiSetupBudgetMs = Math.max(4200, Math.min(8000, 3200 + Math.round(liveRtt * 5)));
+        armSetupTimer(bidiSetupBudgetMs);
+
         this._pruneBlankTurns();
         const setupObj = this._buildSetupPayload(
           word,
@@ -3945,7 +4468,11 @@ export class GeminiLiveVoicePipeline {
           useExtendedConfig,
           isReconnect ? this.wordTurns : []
         );
-        ws.send(JSON.stringify({ setup: setupObj }));
+        try {
+          ws.send(JSON.stringify({ setup: setupObj }));
+        } catch (sendErr) {
+          settleReject(sendErr);
+        }
       };
 
       ws.onmessage = async (event) => {
@@ -3957,10 +4484,21 @@ export class GeminiLiveVoicePipeline {
           const msg = JSON.parse(rawText);
 
           if (msg.setupComplete !== undefined) {
+            if (settled) return;
             setupCompleted = true;
             this.wsSetupCompleted = true;
-            clearTimeout(setupTimeout);
+            clearSetupTimer();
             const setupLatencyMs = Math.round(performance.now() - connectStartMs);
+            const prevReconnectAttempts = this.reconnectAttempts;
+            const outageMs =
+              this.reconnectOutageStartPerfMs !== null
+                ? Math.round(performance.now() - this.reconnectOutageStartPerfMs)
+                : null;
+            this.reconnectAttempts = 0;
+            this.reconnectOutageStartPerfMs = null;
+            this.consecutivePostOpenFailures = 0;
+            this.standbyChimePlayed = false;
+
             debugLogger.log(
               'ws',
               'ws_ready',
@@ -3973,6 +4511,23 @@ export class GeminiLiveVoicePipeline {
                 ...(!useExtendedConfig ? { minimalCfg: true } : {})
               }
             );
+
+            if (prevReconnectAttempts > 0) {
+              debugLogger.log(
+                'info',
+                'reconnect_succeeded',
+                `Recovered voice connection after ${prevReconnectAttempts} attempt(s)${
+                  outageMs !== null ? ` (${(outageMs / 1000).toFixed(1)}s outage)` : ''
+                }`,
+                {
+                  attempts: prevReconnectAttempts,
+                  ...(outageMs !== null ? { outageMs } : {}),
+                  openMs: wsOpenMs,
+                  setupMs: setupLatencyMs,
+                  net: getNetworkSnapshot()
+                }
+              );
+            }
 
             this._pruneBlankTurns();
             const lastTurn = this.wordTurns.length > 0 ? this.wordTurns[this.wordTurns.length - 1] : null;
@@ -3989,7 +4544,7 @@ export class GeminiLiveVoicePipeline {
               this._emitState('speaking', custom.statusText || 'Tutor speaking...');
               this._sendPromptTurn(ws, modelId, custom.text, custom.tag || 'custom_prompt', custom.extra || {});
               this._armCommandWatchdog(custom);
-              resolve();
+              settleResolve();
               return;
             }
 
@@ -4006,7 +4561,7 @@ export class GeminiLiveVoicePipeline {
               this._sendPromptTurn(ws, modelId, finishPrompt, 'mid_sentence_recovery', {
                 interruptedPartial: partial
               });
-              resolve();
+              settleResolve();
               return;
             }
 
@@ -4023,7 +4578,7 @@ export class GeminiLiveVoicePipeline {
               this._sendPromptTurn(ws, modelId, resumePrompt, 'reconnect_continuation', {
                 lastUserText: lastTurn.text
               });
-              resolve();
+              settleResolve();
               return;
             }
 
@@ -4035,74 +4590,11 @@ export class GeminiLiveVoicePipeline {
             ) {
               const replayChunks = this.pendingCommittedReplayChunks;
               this.pendingCommittedReplayChunks = null;
-              this.utteranceReplayAttempts += 1;
-              this.isPhase1InitialTurn = false;
-              this.tutorTurnActive = false;
-              this.listeningForUser = false;
-              this.serverAckedCurrentUserTurn = false;
-              this.replayInFlight = true;
-              this.replayStartedPerfMs = performance.now();
-              this.sentAudioChunksInTurn = 0;
-              this.turnCommitPerfMs = performance.now();
-
-              debugLogger.log(
-                'warn',
-                'utterance_audio_replayed',
-                `Replaying ${replayChunks.length} buffered 16kHz PCM chunks (${(
-                  replayChunks.length * (PCM_CHUNK_MS / 1000)
-                ).toFixed(1)}s) on fresh socket`,
-                {
-                  chunks: replayChunks.length,
-                  replayAttempt: this.utteranceReplayAttempts,
-                  net: getNetworkSnapshot()
-                }
-              );
-
-              this._emitState('connecting', 'Processing your Mandarin...');
-
-              // Always guarantee >= 400ms (8 x 50ms) of clean digital silence at the start of the stream so
-              // Gemini's server-side AutomaticActivityDetection initializes noise_floor = 0.000!
-              const alreadyHasQuietHeader =
-                replayChunks.length >= 6 &&
-                replayChunks.slice(0, 6).every((c) => c === ZERO_PCM16_FRAME_BASE64);
-              if (!alreadyHasQuietHeader) {
-                for (let z = 0; z < 8; z++) {
-                  this._sendRawAudioChunkOnSocket(ws, ZERO_PCM16_FRAME_BASE64);
-                }
-              }
-
-              const finishReplayStream = () => {
-                if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
-                for (let z = 0; z < 12; z++) {
-                  this._sendRawAudioChunkOnSocket(ws, ZERO_PCM16_FRAME_BASE64);
-                }
-                this._flushAudioStreamEnd(ws);
-                const replayNet = getNetworkSnapshot();
-                const replayRtt = typeof replayNet?.rttMs === 'number' ? replayNet.rttMs : 0;
-                const replayWaitMs =
-                  replayRtt >= 250 ? Math.min(5600, 4200 + Math.round(replayRtt * 3)) : 4200;
-                this._armNoReplyTimer(replayWaitMs, 'replay_no_reply', this.lastCommittedMicStats);
-              };
-
-              // Pace replayed audio smoothly (8 chunks / 400ms of audio every 35ms) so server Live VAD
-              // processes the stream reliably instead of dropping a 0ms multi-second burst.
-              let idx = 0;
-              const sendNextBatch = () => {
-                this.replayPacerTimer = null;
-                if (!this.isActive || this.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
-                const end = Math.min(replayChunks.length, idx + 8);
-                for (; idx < end; idx++) {
-                  this._sendRawAudioChunkOnSocket(ws, replayChunks[idx]);
-                }
-                if (idx < replayChunks.length) {
-                  this.replayPacerTimer = setTimeout(sendNextBatch, 35);
-                } else {
-                  finishReplayStream();
-                }
-              };
-              sendNextBatch();
-
-              resolve();
+              this._startPacedPcmReplayOnSocket(ws, replayChunks, {
+                isInPlace: false,
+                micStats: this.lastCommittedMicStats
+              });
+              settleResolve();
               return;
             }
 
@@ -4138,7 +4630,7 @@ export class GeminiLiveVoicePipeline {
                 } else {
                   this._emitState('listening', 'Hearing your Mandarin...');
                 }
-                resolve();
+                settleResolve();
                 return;
               }
 
@@ -4146,13 +4638,13 @@ export class GeminiLiveVoicePipeline {
                 turnExpectation: this.turnExpectation
               });
               this._beginListeningTurn(null, true);
-              resolve();
+              settleResolve();
               return;
             }
 
             // Case 4: Fresh word start (or Phase 1 retry reconnect) -> kick off Phase 1
             this._kickoffPhase1OnReadySocket(ws, word, modelId, isReconnect);
-            resolve();
+            settleResolve();
             return;
           }
 
@@ -4164,21 +4656,33 @@ export class GeminiLiveVoicePipeline {
       };
 
       ws.onerror = () => {
+        if (!setupCompleted) {
+          if (settled) return;
+          // `ws.onclose` normally fires immediately after `onerror` with the close code;
+          // arm a 30ms fallback in case an environment fires `onerror` alone without `onclose`.
+          setTimeout(() => {
+            if (settled || setupCompleted) return;
+            debugLogger.log('warn', 'ws_error_event', `WebSocket error during setup on ${modelId}`, {
+              setupCompleted: false,
+              openMs: wsOpenMs,
+              net: getNetworkSnapshot()
+            });
+            const wsErr = new Error(`WebSocket error on ${modelId}`);
+            wsErr.isTransportConnectTimeout = wsOpenMs === null;
+            wsErr.loggedSetupClose = true;
+            settleReject(wsErr);
+          }, 30);
+          return;
+        }
         debugLogger.log('warn', 'ws_error_event', `WebSocket error event fired on ${modelId}`, {
-          setupCompleted,
+          setupCompleted: true,
           openMs: wsOpenMs,
           net: getNetworkSnapshot()
         });
-        if (!setupCompleted) {
-          clearTimeout(setupTimeout);
-          const wsErr = new Error(`WebSocket error on ${modelId}`);
-          wsErr.isTransportConnectTimeout = wsOpenMs === null;
-          reject(wsErr);
-        }
       };
 
       ws.onclose = (ev) => {
-        clearTimeout(setupTimeout);
+        clearSetupTimer();
         debugLogger.finalizeStreamingEntries();
         if (this.ws === ws) {
           this.ws = null;
@@ -4189,6 +4693,7 @@ export class GeminiLiveVoicePipeline {
         const wasClean = Boolean(ev.wasClean);
 
         if (!setupCompleted) {
+          if (settled) return;
           debugLogger.log(
             'warn',
             'ws_close_during_setup',
@@ -4200,7 +4705,8 @@ export class GeminiLiveVoicePipeline {
           );
           setupErr.isSetupSchemaRejection = code === 1007 || code === 1008;
           setupErr.isTransportConnectTimeout = wsOpenMs === null;
-          reject(setupErr);
+          setupErr.loggedSetupClose = true;
+          settleReject(setupErr);
           return;
         }
 
@@ -4597,7 +5103,10 @@ export class GeminiLiveVoicePipeline {
           ttfaMs,
           audioSec: totalAudioSec,
           audibleSec,
-          spokenChars: completedTutorText.length
+          spokenChars: completedTutorText.length,
+          underruns: this.turnPlaybackUnderruns,
+          ...(this.turnInitBufferMs !== null ? { initBufMs: this.turnInitBufferMs } : {}),
+          ...(this.turnMaxChunkGapMs > 0 ? { maxGapMs: this.turnMaxChunkGapMs } : {})
         });
 
         this.turnFirstAudioTtfaMs = null;
@@ -4605,6 +5114,10 @@ export class GeminiLiveVoicePipeline {
         this.turnAudioSec = 0;
         this.turnAudibleChunks = 0;
         this.turnAudibleSec = 0;
+        this.turnPlaybackUnderruns = 0;
+        this.turnInitBufferMs = null;
+        this.turnMaxChunkGapMs = 0;
+        this.lastAudioChunkPerfMs = 0;
 
         const pendingCue = detectSpokenTerminalCue(completedTutorText);
 
@@ -5692,6 +6205,15 @@ export class GeminiLiveVoicePipeline {
     src.buffer = audioBuffer;
     src.connect(this.audioCtx.destination);
 
+    const nowPerf = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    if (this.lastAudioChunkPerfMs > 0) {
+      const gapMs = Math.round(nowPerf - this.lastAudioChunkPerfMs);
+      if (gapMs > this.turnMaxChunkGapMs) {
+        this.turnMaxChunkGapMs = gapMs;
+      }
+    }
+    this.lastAudioChunkPerfMs = nowPerf;
+
     const now = this.audioCtx.currentTime;
     if (this.nextPlayTime < now) {
       const net = getNetworkSnapshot();
@@ -5699,7 +6221,7 @@ export class GeminiLiveVoicePipeline {
       const isDegradedCell =
         rttMs >= 250 || net?.eff === '3g' || net?.eff === '2g' || net?.eff === 'slow-2g';
       const isCellular = net?.type === 'cellular' || rttMs >= 100;
-      const isMidTurnUnderrun = this.turnAudioChunks > 0;
+      const isMidTurnUnderrun = this.turnAudibleChunks > 0 || this.turnInitBufferMs !== null;
       // Adaptive jitter buffer: prevents Gemini 4 Live's ultra-fast streaming chunks from
       // stutter-stepping syllable-by-syllable during cellular packet jitter (rtt=150-450ms).
       const cushionSec = isMidTurnUnderrun
@@ -5713,6 +6235,11 @@ export class GeminiLiveVoicePipeline {
         : isCellular
         ? 0.22
         : 0.10;
+      if (isMidTurnUnderrun) {
+        this.turnPlaybackUnderruns += 1;
+      } else {
+        this.turnInitBufferMs = Math.round(cushionSec * 1000);
+      }
       this.nextPlayTime = now + cushionSec;
     }
 
@@ -5750,10 +6277,15 @@ export class GeminiLiveVoicePipeline {
 
   _closeRawSocketOnly() {
     this._clearTurnTimers();
+    if (this.wsSetupTimeout) {
+      clearTimeout(this.wsSetupTimeout);
+      this.wsSetupTimeout = null;
+    }
     this.hasUnflushedAudio = false;
     this.wsSetupCompleted = false;
     if (this.ws) {
       try {
+        this.ws.onopen = null;
         this.ws.onclose = null;
         this.ws.onerror = null;
         this.ws.onmessage = null;

@@ -14,12 +14,12 @@
  */
 
 import { computeDeterministicScore, computeFsrsV5, scoreLabel } from './fsrs.js';
-import { APP_VERSION, debugLogger, getNetworkSnapshot } from './debug-logger.js?v=45';
+import { APP_VERSION, debugLogger, getNetworkSnapshot } from './debug-logger.js?v=46';
 import {
   ENABLE_USER_ASK_BACK_FLOW,
   GeminiLiveVoicePipeline
-} from './live-audio.js?v=45';
-import { numberedPinyinToToneMarks } from './pinyin-utils.js?v=45';
+} from './live-audio.js?v=46';
+import { numberedPinyinToToneMarks } from './pinyin-utils.js?v=46';
 import { SAMPLE_TAIWAN_BATCH } from './sample-vocab.js';
 
 /**
@@ -1913,11 +1913,20 @@ ${prevBlock}
         typeof statusText === 'string' &&
         /feedback|recording|confirm|hearing/i.test(statusText);
       orbSub = isSpecialListening ? statusText : 'Tap to pause';
+      if ((debugLogger.context.phase || 1) >= 2) {
+        this.prewarmUpcomingWord();
+      }
     } else if (state === 'speaking') {
       orbTitle = 'SPEAKING';
       orbSub = 'Tap to pause';
     } else if (state === 'connecting') {
-      orbTitle = this.sessionActive ? 'THINKING' : 'STARTING';
+      const isReconnectingStatus =
+        typeof statusText === 'string' && /^(?:Reconnecting|Weak signal)/i.test(statusText);
+      orbTitle = isReconnectingStatus
+        ? 'RECONNECTING'
+        : this.sessionActive
+        ? 'THINKING'
+        : 'STARTING';
       orbSub = statusText || 'Connecting...';
     } else {
       orbTitle = String(state || 'READY').toUpperCase();
@@ -2022,9 +2031,6 @@ ${prevBlock}
 
   setPhaseIndicator(stepNum) {
     debugLogger.setContext({ phase: stepNum });
-    if (stepNum === 2 || stepNum === 3) {
-      this.prewarmUpcomingWord();
-    }
   }
 
   prewarmUpcomingWord() {
@@ -2129,14 +2135,19 @@ ${prevBlock}
         this.requestWakeLock();
         this._bindMediaSessionActionHandlers();
         this.pipeline.recoverAfterVisibilityRestore().catch(() => {});
-        if (this.pipeline.isDisconnected()) {
+        if (!this.pipeline.wakeReconnectIfWaiting('visibility_restore') && this.pipeline.isDisconnected()) {
           this.pipeline.reconnectCurrentWord().catch(() => {});
         }
       }
     });
 
     window.addEventListener('online', () => {
-      if (this.sessionActive && !this.sessionPaused && this.pipeline.isDisconnected()) {
+      if (
+        this.sessionActive &&
+        !this.sessionPaused &&
+        !this.pipeline.wakeReconnectIfWaiting('window_online') &&
+        this.pipeline.isDisconnected()
+      ) {
         this.pipeline.reconnectCurrentWord().catch(() => {});
       }
       this.flushPendingFeedbackOutbox().catch(() => {});
